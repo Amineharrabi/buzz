@@ -59,15 +59,18 @@ def has_gpu() -> bool:
     return run(["docker", "run", "--rm", "--network", "none", *GPU_ARGS, "--entrypoint", "test", "buzz/sim", "-e", "/dev/dxg"]).returncode == 0
 
 
-def build() -> int:
+def build(quiet: bool = False) -> int:
     """Build both images at the same time. Unchanged layers come from the cache."""
-    return subprocess.run(["docker", "compose", "build"], cwd=ROOT, env=child_env()).returncode
+    if not quiet:
+        return subprocess.run(["docker", "compose", "build"], cwd=ROOT, env=child_env()).returncode
+    started = time.time()
+    return 0 if _report("build", run(["docker", "compose", "build"]), started) else 1
 
 
 def _report(name: str, result: subprocess.CompletedProcess[str], started: float) -> bool:
     ok = result.returncode == 0
     lines = (result.stdout + result.stderr).strip().splitlines()
-    print(f"{'PASS' if ok else 'FAIL'}  {name}  ({time.time() - started:.1f} s)  {lines[-1] if ok and lines else ''}")
+    print(f"{'PASS' if ok else 'FAIL'}  {name}  ({time.time() - started:.1f} s)  {lines[-1].strip() if ok and lines else ''}")
     if not ok:
         print("\n".join(lines[-60:]))
     return ok
@@ -238,7 +241,7 @@ def main() -> int:
         return test_unit() if args.suite == "unit" else test_sim()
     if args.command == "bench":
         return bench(args.modes, args.seconds)
-    return build() or test_unit()
+    return build(quiet=True) or test_unit()
 
 
 if __name__ == "__main__":

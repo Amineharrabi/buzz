@@ -1,5 +1,5 @@
 # Onboard layer: PX4 bridge (DDS agent), PX4 messages, buzz_core and the ROS nodes.
-FROM ros:jazzy-ros-base AS base
+FROM ros:jazzy-ros-base@sha256:72ddfbf080e5aa3f12270626523dbfd8f38a2becb494ef19d40850196bf33adb AS base
 SHELL ["/bin/bash", "-c"]
 
 # DDS agent, built against the Fast DDS already in the ROS image instead of a second copy.
