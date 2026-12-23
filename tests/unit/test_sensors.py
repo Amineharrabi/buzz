@@ -98,6 +98,17 @@ def test_dark_pictures_are_noisier_than_bright_ones() -> None:
     assert noise(120) < 0.03 < noise(6) / 2
 
 
+def test_haze_leaves_no_edges_that_stand_still_in_the_picture() -> None:
+    """A coarse haze grid once gave every dusty picture fixed 40-pixel blocks, and visual odometry followed those."""
+    quiet = CameraModel(full_well=1e9, read_noise=0.0)
+    ramp = np.outer(np.linspace(0.2, 2.5, 10), np.ones(16))
+    checker = np.indices((400, 1280)).sum(axis=0) % 2 * 120.0
+    seen = corrupt_image(checker, ramp, quiet, np.random.default_rng(0), views=2).astype(float)
+    contrast = np.abs(np.diff(seen, axis=1)).mean(axis=1)
+    assert contrast[0] > 2 * contrast[-1]                       # haze thickens down the picture
+    assert np.abs(np.diff(contrast)).max() < 0.03 * contrast[0]  # and does so without steps
+
+
 def test_haze_flattens_contrast() -> None:
     stripes = np.tile(np.array([60, 160], dtype=np.uint8).repeat(4), (80, 20))
     clear = corrupt_image(stripes, None, CameraModel(), np.random.default_rng(4))

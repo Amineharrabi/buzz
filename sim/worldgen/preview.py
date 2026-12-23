@@ -12,7 +12,7 @@ MARGIN_M = 0.4
 SLICES = (0.15, 1.2, 1.9)  # heights above the floor to look at
 COLOURS: dict[str, tuple[int, int, int]] = {
     "wall": (45, 48, 56), "door": (150, 95, 45), "glass": (0, 160, 215), "mirror": (190, 40, 190),
-    "rubble": (140, 125, 100), "stair": (110, 110, 200), "wire": (220, 40, 40), "rebar": (220, 90, 30),
+    "street": (150, 150, 145), "rubble": (140, 125, 100), "stair": (110, 110, 200), "wire": (220, 40, 40), "rebar": (220, 90, 30),
 }
 FLOOR, REACHED, HOLE, PAPER = (222, 222, 222), (206, 236, 206), (250, 214, 150), (255, 255, 255)
 

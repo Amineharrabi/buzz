@@ -85,6 +85,7 @@ class Builder:
         self._rubble()
         self._wires()
         self._air()
+        self._street()
         return self.scene
 
     def _base(self, level: int) -> float:
@@ -321,6 +322,20 @@ class Builder:
             centre = (x + math.sin(tilt) * length / 2, y, top - math.cos(tilt) * length / 2)
             self.scene.solids.append(Solid("wire", "cylinder", centre, (thickness, thickness, length), "metal", (0.0, -tilt, 0.0), room.level))
             self.scene.note("wire")
+
+    def _street(self) -> None:
+        """Debris in front of the building and a wall across the street, as there would be. Uses its own dice, so the
+        building stays the same."""
+        rng, (door, _, _) = random.Random(f"street-{self.p.seed}"), self.scene.start
+        y, height, width = -rng.uniform(6.0, 8.0), rng.uniform(2.0, 3.5), self.p.width + 10.0
+        self.scene.solids.append(Solid("street", "box", (self.p.width / 2, y, height / 2), (width, 0.25, height), "wall"))
+        for _ in range(rng.randint(28, 44)):
+            size = (rng.uniform(0.06, 0.5), rng.uniform(0.06, 0.5), rng.uniform(0.05, 0.35))
+            x, y = rng.uniform(-1.5, self.p.width + 1.5), rng.uniform(-5.5, -0.4)
+            if abs(x - door) < 0.9 and y > -2.4:
+                continue  # room for the operator and the way in
+            turn = (rng.uniform(-0.3, 0.3), rng.uniform(-0.3, 0.3), rng.uniform(-math.pi, math.pi))
+            self.scene.solids.append(Solid("street", "box", (x, y, size[2] / 2), size, "concrete", turn))
 
     def _air(self) -> None:
         for _ in range(self.p.smoke_clouds):

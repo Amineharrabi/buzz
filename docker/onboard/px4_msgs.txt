@@ -9,3 +9,5 @@ VehicleStatus.msg
 BatteryStatus.msg
 FailsafeFlags.msg
 EstimatorStatusFlags.msg
+DistanceSensor.msg
+SensorOpticalFlow.msg

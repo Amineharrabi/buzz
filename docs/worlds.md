@@ -25,7 +25,8 @@ Everything is one list of solids (`scene.py`). The Gazebo world, metadata, reach
 - Reachable floor: 95% on average, 64% at worst.
 - Worlds containing each hazard: glass, wires, rubble and missing doors 24, broken walls 23, plain rooms 21,
   collapsed floors 17, stairs 16, mirrors 14, dark rooms 12, rebar 11, dust 8, smoke 8.
-- The heaviest world (seed 22, 418 solids) runs at real-time speed with cameras on, using 1.7 cores and 393 MB.
+- The heaviest world (seed 22) ran at real-time speed with cameras on, using 1.7 cores and 393 MB. That was with 418 solids,
+  before the street added 44 more. It has not been measured again since.
 
 ## Sensor faults
 Gazebo's depth camera gets glass, mirrors and dust wrong, so `sim/sensors/` corrects its output:
@@ -38,8 +39,8 @@ Gazebo's depth camera gets glass, mirrors and dust wrong, so `sim/sensors/` corr
 | Low light | Automatic gain up to 12x, with the noise that brings |
 
 ## Limits to keep in mind
+- The street outside is a simple stand-in: loose debris and one long wall, so the cameras have something to look at.
 - The sensor constants are plausible values, **not fitted to a real sensor**. Replace them once hardware is chosen.
-- The models are tested on their own. They join the live camera streams in M2, when something first uses those streams.
 - Mirrors look plain grey to the stereo cameras, because Gazebo does not render reflections. Real mirrors are harder.
 - Glass is not drawn at all, but it is solid: the drone collides with it.
 - Lamps shine through walls, because shadows are off. Buildings marked dark have no lamps, so they are truly dark.

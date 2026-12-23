@@ -18,7 +18,7 @@ def _flight(offset: float = 0.0, height: float = 1.0, hold_s: float = 30.0, end_
     rows += [{**ground, "time_s": 10 + i * 0.02, "x": offset, "z": 0.0175 + height} for i in range(int(hold_s / 0.02) + 1)]
     rows.append({**ground, "time_s": 12 + hold_s, "z": end_z})
     events: list[dict[str, object]] = [
-        {"time_s": 10.0, "phase": "holding", "reason": ""},
+        {"time_s": 10.0, "phase": "idle", "reason": ""},
         {"time_s": 10.0 + hold_s, "phase": "landing", "reason": ""},
         {"time_s": 12.0 + hold_s, "phase": "done", "reason": ""},
     ]

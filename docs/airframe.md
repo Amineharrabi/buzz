@@ -12,10 +12,12 @@ All values live in `config/airframes/buzz_100.toml`. Nothing here has been measu
 | Motors and propellers | 13 | assumed |
 | Motor controller | 4 | assumed |
 | Frame and guards | 10 | assumed |
-| Stereo cameras and ToF sensor | 5 | assumed |
+| Stereo cameras, ToF camera, flow and range sensor | 5 | assumed |
 | Thermal camera | 2 | assumed |
 | Radio, lamp, wiring, dock plate | 5 | assumed |
 | **Total** | **75** | |
+
+The lamp is assumed to be an LED that flashes only while the cameras expose: 5 W at the peak, 0.4 W on average.
 
 There is no spare weight. Any part that comes in heavier costs flight time.
 

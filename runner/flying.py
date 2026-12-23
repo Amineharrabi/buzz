@@ -1,0 +1,257 @@
+"""Fly missions in the simulator, each in its own set of containers, and have the evaluator judge them."""
+
+from __future__ import annotations
+
+import json
+import subprocess
+import threading
+import time
+from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import asdict, dataclass, field
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from runner.host import ROOT, RUNS, child_env, compose, has_gpu, run, world_name
+
+FROZEN_S = 12.0        # simulator truth is written 50 times a second, so this much silence means it has stopped
+START_LIMIT_S = 75.0   # time to reach the first hover
+MAX_ATTEMPTS = 3       # a frozen simulator or an overloaded computer says nothing about the drone, so the flight is repeated
+
+
+@dataclass(frozen=True)
+class Flight:
+    """Settings of one flight. Saved with the results, so any run can be repeated."""
+
+    name: str = "hover"
+    airframe: str = "buzz_100"
+    cameras: bool = False      # with cameras it flies on its own vision, without them on simulator truth
+    step_s: float = 0.004
+    hold_s: float = 30.0       # for hover flights
+    bumps: int = 0
+    world: int | None = None   # seed of a generated building, None for the empty room
+    go: bool = False           # fly to a goal inside the building and back, instead of hovering
+    fault: str = ""            # "cameras" or "darkness"
+    fault_after_m: float = 1e9
+    fault_for_s: float = 1e9
+    expect_home: bool = True   # False if the drone may land where it is
+    truth: bool = False        # with cameras, but steering by simulator truth. For recordings only
+    record: bool = False       # keep the camera and IMU data for vio_replay
+    needs_goal: bool = True    # False if a fault is expected to interrupt the way to the goal
+    alone: bool = False        # no other flight at the same time, so its processor time can be held against the budget
+
+
+@dataclass
+class Progress:
+    """Notices when a file stops growing."""
+
+    path: Path
+    size: int = -1
+    since: float = field(default_factory=time.monotonic)
+
+    def stopped(self) -> bool:
+        size = self.path.stat().st_size if self.path.exists() else 0
+        if size != self.size:
+            self.size, self.since = size, time.monotonic()
+        return size > 0 and time.monotonic() - self.since > FROZEN_S
+
+
+class Containers:
+    """The simulator, sensors and onboard computer of one flight."""
+
+    def __init__(self, flight: Flight, folder: Path, world: str) -> None:
+        self.flight, self.folder = flight, folder
+        self.project = f"buzz-{folder.name}"
+        self.gpu = flight.cameras and has_gpu()
+        self.env = {"BUZZ_CAMERAS": "1" if flight.cameras else "0", "BUZZ_STEP_S": str(flight.step_s), "BUZZ_RECORD": "1",
+                    "BUZZ_AIRFRAME": flight.airframe, "BUZZ_WORLD": world, "BUZZ_RUN_HOST_DIR": str(folder)}
+
+    def compose(self, *args: str) -> list[str]:
+        # Always with the same files: compose recreates the simulator if its settings seem to have changed.
+        return compose(self.project, *args, gpu=self.gpu)
+
+    def start_simulator(self) -> None:
+        up = run(self.compose("up", "-d", "sim"), self.env, timeout=120)
+        if up.returncode != 0:
+            raise RuntimeError(up.stderr[-1500:])
+        if self.flight.cameras:
+            self._start_sensors()
+
+    def _start_sensors(self) -> None:
+        flight = self.flight
+        args = ["--fault-log", "/run_out/faults.jsonl"]
+        if flight.fault:
+            args += ["--fault", flight.fault, "--fault-after", str(flight.fault_after_m), "--fault-for", str(flight.fault_for_s)]
+        if flight.truth:
+            args += ["--truth"]
+        if flight.record:
+            args += ["--record", "/run_out/recording"]
+        started = run(self.compose("run", "-d", "-T", "--no-deps", "--name", f"{self.project}-gateway", "sensors", *args), self.env, timeout=120)
+        if started.returncode != 0:
+            raise RuntimeError(started.stderr[-1500:])
+
+    def start_onboard(self, mission: str) -> subprocess.Popen[str]:
+        mode = "fly-blind" if not self.flight.cameras else "fly-truth" if self.flight.truth else "fly"
+        args = self.compose("run", "--rm", "-T", "--no-deps", "onboard", mode, "-p", f"mission:={mission}",
+                            "-p", "event_log:=/run_out/events.jsonl", "-p", "track_log:=/run_out/track.csv")
+        with (self.folder / "onboard.log").open("w", encoding="utf-8") as log:
+            return subprocess.Popen(args, cwd=ROOT, env=child_env(self.env), stdout=log, stderr=subprocess.STDOUT, text=True)
+
+    def in_simulator(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return run(self.compose("exec", "-T", "sim", *args), self.env, timeout=60)
+
+    def stop(self) -> None:
+        """Save the logs, then remove everything this flight started."""
+        (self.folder / "sim.log").write_text(run(self.compose("logs", "--no-color", "sim"), self.env).stdout, encoding="utf-8")
+        if self.flight.cameras:
+            gateway = run(["docker", "logs", f"{self.project}-gateway"])
+            (self.folder / "sensors.log").write_text(gateway.stdout + gateway.stderr, encoding="utf-8")
+        run(self.compose("down", "-v", "-t", "1", "--remove-orphans"), self.env)
+        leftovers = run(["docker", "ps", "-aq", "--filter", f"name={self.project}"]).stdout.split()
+        if leftovers:
+            run(["docker", "rm", "-f", *leftovers])
+
+
+def _wait(done: Callable[[], bool], simulator: Progress, limit_s: float) -> str:
+    """Wait for something. Returns "done", "frozen" if the simulator stopped, or "late"."""
+    deadline = time.monotonic() + limit_s
+    while time.monotonic() < deadline:
+        if done():
+            return "done"
+        if simulator.stopped():
+            return "frozen"
+        time.sleep(0.3)
+    return "late"
+
+
+def _shove(containers: Containers) -> None:
+    """Shove the drone several times, leaving room to recover in between."""
+    flight = containers.flight
+    model = flight.airframe if flight.cameras else f"{flight.airframe}_blind"
+    for _ in range(flight.bumps):
+        time.sleep(1.0)
+        result = containers.in_simulator("python3", "-m", "sim.truth.bump", "--spec", f"/buzz/config/airframes/{flight.airframe}.toml",
+                                         "--model", f"{model}_0", "--step", str(flight.step_s), "--log", "/run_out/bumps.jsonl")
+        if result.returncode != 0:
+            print(f"bump failed: {result.stderr[-400:]}")
+        time.sleep(4.5)
+
+
+def _take_picture(containers: Containers) -> None:
+    result = containers.in_simulator("python3", "-m", "sim.bench.snapshot", "--save", "/run_out")
+    (containers.folder / "snapshot.log").write_text(result.stdout + result.stderr, encoding="utf-8")
+
+
+def _explain_freeze(containers: Containers) -> None:
+    """What every thread of the simulator was waiting for, to find the cause of a freeze later."""
+    threads = containers.in_simulator("ps", "-eLo", "pid,tid,stat,wchan:32,pcpu,comm")
+    (containers.folder / "frozen.log").write_text(threads.stdout + threads.stderr, encoding="utf-8")
+
+
+def _follow(containers: Containers, onboard: subprocess.Popen[str]) -> str:
+    """Watch one flight to its end. Returns the same words as _wait."""
+    flight, folder = containers.flight, containers.folder
+    simulator = Progress(folder / "truth.csv")
+    events = folder / "events.jsonl"
+
+    def hovering() -> bool:
+        return onboard.poll() is not None or (events.exists() and '"idle"' in events.read_text(encoding="utf-8"))
+
+    state = _wait(hovering, simulator, START_LIMIT_S)
+    if state != "done":
+        return state
+    if flight.cameras and not flight.go:
+        _take_picture(containers)
+    _shove(containers)
+    return _wait(lambda: onboard.poll() is not None, simulator, 240.0 if flight.go else max(180.0, flight.hold_s * 3))
+
+
+_starting = threading.Lock()
+
+
+def _attempt(flight: Flight) -> tuple[Path, str]:
+    """Fly once. Returns the folder with the logs, and how it ended."""
+    with _starting:  # folder names carry the time in seconds
+        folder = RUNS / f"{datetime.now():%Y%m%d-%H%M%S}-{flight.name}"
+        folder.mkdir(parents=True)
+    world = world_name(flight.world)
+    config = folder / "config.json"
+    config.write_text(json.dumps(asdict(flight), indent=2), encoding="utf-8")
+    plan = _judge("plan", folder, world)
+    config.write_text(json.dumps({**asdict(flight), **plan}, indent=2), encoding="utf-8")
+    containers = Containers(flight, folder, world)
+    state = "late"
+    try:
+        containers.start_simulator()
+        onboard = containers.start_onboard(plan["mission"])
+        try:
+            state = _follow(containers, onboard)
+            if state == "frozen":
+                _explain_freeze(containers)
+        finally:
+            if onboard.poll() is None:
+                onboard.kill()
+        time.sleep(1)  # let the recorder write its last lines
+    finally:
+        containers.stop()
+    return folder, state
+
+
+def _judge(what: str, folder: Path, world: str) -> dict[str, Any]:
+    """Ask the evaluator, which runs in the simulator container because it needs NumPy."""
+    meta = [f"/buzz/sim/worlds/{world}/meta.json"] if world else []
+    path = "/run_out/config.json" if what == "plan" else "/run_out"
+    result = run(["docker", "run", "--rm", "--network", "none", "-v", f"{ROOT}:/buzz:ro", "-v", f"{folder}:/run_out",
+                  "buzz/sim", "python3", "-m", "eval.judge", what, path, *meta], timeout=120)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr[-1500:])
+    return json.loads(result.stdout.strip().splitlines()[-1])
+
+
+def void_reason(state: str, verdict: dict[str, Any]) -> str:
+    """Why this flight says nothing about the drone, or empty if it does."""
+    if state == "frozen":
+        return "the simulator froze"
+    if verdict.get("overloaded"):
+        return f"the computer was too busy, {verdict['slowdown']:.1f} times slower than idle"
+    return ""
+
+
+def fly(flight: Flight) -> tuple[Path, bool]:
+    """Fly one mission and judge it from simulator truth. Only void flights are repeated, whether they went well or not."""
+    for attempt in range(1, MAX_ATTEMPTS + 1):
+        folder, state = _attempt(flight)
+        verdict = _judge("flight", folder, world_name(flight.world))
+        void = void_reason(state, verdict)
+        if not void:
+            break
+        print(f"VOID  {flight.name}: {void} (attempt {attempt} of {MAX_ATTEMPTS}), see {folder.relative_to(ROOT).as_posix()}", flush=True)
+    passed, lines = bool(verdict["passed"]) and state == "done" and not void, list(verdict["lines"])
+    if void:
+        lines.append(f"void every time: {void}")
+    elif state != "done":
+        lines.append("the flight took too long")
+    print("\n".join([f"{'PASS' if passed else 'FAIL'}  {flight.name}: {lines[0]}", *(f"      {line}" for line in lines[1:]),
+                     f"      {folder.relative_to(ROOT).as_posix()}"]), flush=True)
+    return folder, passed
+
+
+def fly_all(flights: list[Flight], at_once: int) -> int:
+    """Fly several independent flights side by side, in the given order. Those that need the computer alone go first."""
+    passed = [fly(flight)[1] for flight in flights if flight.alone]
+    with ThreadPoolExecutor(max_workers=at_once) as pool:
+        passed += [ok for _, ok in pool.map(fly, [flight for flight in flights if not flight.alone])]
+    return 0 if all(passed) else 1
+
+
+GO_SEEDS = (0, 1, 3, 4, 5, 7, 8, 9, 10, 11)
+BUDGET_SEED = 1  # the building where the onboard software has the most to do
+
+TEST_GROUPS: dict[str, list[Flight]] = {
+    "hover": [Flight("hover", cameras=True, hold_s=60.0, world=0, alone=True), Flight("hover-bumped", hold_s=28.0, bumps=3)],
+    "fail": [Flight("cameras-fail", cameras=True, world=0, go=True, fault="cameras", fault_after_m=4.0, needs_goal=False),
+             Flight("darkness", cameras=True, world=0, go=True, fault="darkness", fault_after_m=4.0, needs_goal=False, expect_home=False),
+             Flight("dark-rooms", cameras=True, world=2, go=True)],
+    "go": [Flight(f"go-{seed:02d}", cameras=True, world=seed, go=True, alone=seed == BUDGET_SEED) for seed in GO_SEEDS],
+}

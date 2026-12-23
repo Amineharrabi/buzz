@@ -1,0 +1,171 @@
+#include <gtest/gtest.h>
+
+#include "buzz/vision_gate.hpp"
+
+using namespace buzz;
+
+namespace {
+
+struct Bench {
+  VisionGate gate;
+  PoseHistory autopilot{60.0};
+  FlowWitness flow;
+  double flow_speed{0.0};    // forward, as the flow sensor sees it
+  double vision_speed{0.0};  // forward, as vision sees it
+  double t{0.0};
+
+  // Vision at 20 Hz for some seconds, standing at the given place in its own frame.
+  std::optional<VisionOutput> run(double seconds, const Pose& vision, bool good) {
+    std::optional<VisionOutput> out;
+    const double end = t + seconds;
+    for (; t < end; t += 0.05) {
+      autopilot.add(t, autopilot_pose);
+      VisionEstimate e;
+      e.time_s = t;
+      e.pose = vision;
+      travelled += vision_speed * 0.05;
+      e.pose.position.x += travelled;
+      e.velocity.x = vision_speed;
+      flow.on_range(t, height);
+      flow.on_flow({t, 0.05, 0.0, flow_speed * 0.05 / height, 0.0, 0.0, 0.0, dark ? 0 : 200});
+      e.matched_enough = good;
+      e.barely_matched = weak;
+      out = gate.on_estimate(e, autopilot, flow);
+    }
+    return out;
+  }
+  Pose autopilot_pose{};
+  double travelled{0.0};
+  double height{1.0};
+  bool weak{false};  // only counts while matches are not good
+  bool dark{false};  // the flow sensor sees nothing
+};
+
+}  // namespace
+
+TEST(VisionGate, PassesGoodVisionUnchanged) {
+  Bench s;
+  const auto out = s.run(2.0, {{1, 2, 3}, from_yaw(0.3)}, true);
+  ASSERT_TRUE(out);
+  EXPECT_NEAR(out->pose.position.y, 2.0, 1e-12);
+  EXPECT_EQ(out->resets, 0);
+}
+
+TEST(VisionGate, CutsOffLostVision) {
+  Bench s;
+  s.run(2.0, {}, true);
+  EXPECT_FALSE(s.run(0.6, {}, false));
+  EXPECT_FALSE(s.gate.feeding());
+}
+
+TEST(VisionGate, ReturnsWithoutAJump) {
+  Bench s;
+  s.run(2.0, {}, true);
+  s.run(1.0, {}, false);
+  s.gate.forget();
+  // The estimator restarted somewhere else with another heading, while the drone drifted a little.
+  s.autopilot_pose = {{4.0, -1.0, 1.2}, from_yaw(1.0)};
+  const auto out = s.run(1.5, {{0.5, 0.2, 0.0}, from_yaw(-0.4)}, true);
+  ASSERT_TRUE(out);
+  EXPECT_EQ(out->resets, 1);
+  EXPECT_NEAR(out->pose.position.x, 4.0, 1e-9);
+  EXPECT_NEAR(out->pose.position.y, -1.0, 1e-9);
+  EXPECT_NEAR(out->pose.position.z, 1.2, 1e-9);
+  EXPECT_NEAR(yaw_of(out->pose.attitude), 1.0, 1e-9);
+}
+
+TEST(VisionGate, AJumpCutsItOffAtOnce) {
+  Bench s;
+  s.run(2.0, {}, true);
+  EXPECT_FALSE(s.run(0.05, {{1.0, 0, 0}, {}}, true));
+}
+
+TEST(VisionGate, SilenceIsNoticed) {
+  Bench s;
+  s.run(2.0, {}, true);
+  EXPECT_EQ(s.gate.on_tick(s.t + 0.7, s.flow), Trust::kLost);
+  EXPECT_FALSE(s.gate.feeding());
+}
+
+TEST(VisionGate, BelievesMovementThatTheFlowSensorFeelsToo) {
+  Bench s;
+  s.run(2.0, {}, true);
+  s.flow_speed = s.vision_speed = 0.8;
+  EXPECT_TRUE(s.run(3.0, {}, true));
+}
+
+TEST(VisionGate, CutsOffVisionThatRunsAway) {
+  Bench s;
+  s.run(2.0, {}, true);
+  s.vision_speed = 0.6;
+  EXPECT_FALSE(s.run(1.0, {}, true));
+  EXPECT_EQ(s.gate.cause(), "disagreement");
+}
+
+TEST(VisionGate, DoesNotTakeVisionBackWithAWrongSpeed) {
+  Bench s;
+  s.run(2.0, {}, true);
+  s.run(1.0, {}, false);
+  s.vision_speed = 2.0;  // smooth and well matched, but the drone is standing still
+  EXPECT_FALSE(s.run(6.0, {}, true));
+  EXPECT_FALSE(s.gate.feeding());
+}
+
+TEST(VisionGate, KnowsWhatTheDroneCannotDo) {
+  Bench s;
+  s.run(2.0, {}, true);
+  s.flow_speed = s.vision_speed = 5.0;
+  EXPECT_FALSE(s.run(0.2, {}, true));
+}
+
+TEST(VisionGate, IgnoresVisionAfterTouchdownButNotBeforeTakeoff) {
+  Bench s;
+  s.height = 0.04;
+  EXPECT_TRUE(s.run(2.0, {}, true));
+  s.height = 1.0;
+  EXPECT_TRUE(s.run(1.0, {}, true));
+  s.height = 0.04;
+  EXPECT_FALSE(s.run(1.0, {}, true));
+  EXPECT_EQ(s.gate.cause(), "touchdown");
+  EXPECT_TRUE(s.run(7.0, {}, true));  // ready for the next flight
+}
+
+TEST(VisionGate, WeakVisionLeavesLevelMovementToTheFlowSensor) {
+  Bench s;
+  s.weak = true;
+  const double before = s.run(2.0, {}, true)->pose.position.x;
+  s.flow_speed = 0.35;
+  s.vision_speed = 0.20;
+  const auto out = s.run(4.0, {}, false);
+  ASSERT_TRUE(out);
+  EXPECT_NEAR(out->pose.position.x - before, 1.4, 0.03);
+  EXPECT_NEAR(out->velocity.x, 0.35, 0.01);
+  EXPECT_EQ(out->resets, 0);
+  EXPECT_EQ(s.gate.trust(), Trust::kShaky);
+}
+
+TEST(VisionGate, WithoutFlowWeakVisionIsAllThereIs) {
+  Bench s;
+  s.weak = s.dark = true;
+  const double before = s.run(2.0, {}, true)->pose.position.x;
+  s.vision_speed = 0.20;
+  EXPECT_NEAR(s.run(4.0, {}, false)->pose.position.x - before, 0.8, 0.03);
+}
+
+TEST(VisionGate, CarriesOnForAMomentOnFlowAlone) {
+  Bench s;
+  s.run(2.0, {}, true);
+  EXPECT_FALSE(s.run(3.0, {}, false));
+  EXPECT_TRUE(s.gate.vision_lost());
+  EXPECT_EQ(s.gate.trust(), Trust::kShaky);
+  s.run(4.0, {}, false);
+  EXPECT_EQ(s.gate.trust(), Trust::kLost);
+}
+
+TEST(VisionGate, IsLostAtOnceInTheDark) {
+  Bench s;
+  s.run(2.0, {}, true);
+  s.dark = true;
+  s.run(0.6, {}, false);
+  EXPECT_EQ(s.gate.trust(), Trust::kLost);
+}

@@ -7,6 +7,7 @@ services:
     build: {context: ., dockerfile: docker/sim/Dockerfile}
     environment:
       ROS_DOMAIN_ID: "10"
+      GZ_PARTITION: buzz
       BUZZ_AIRFRAME: ${BUZZ_AIRFRAME:-buzz_100}
       BUZZ_CAMERAS: ${BUZZ_CAMERAS:-1}
       BUZZ_STEP_S: ${BUZZ_STEP_S:-0.004}
@@ -16,15 +17,36 @@ services:
       - .:/buzz:ro
       - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
     init: true
+    ipc: shareable
+    shm_size: 512m
     mem_limit: 4g
+  sensors:                      # part of the simulator: makes the perfect sensors realistic
+    image: buzz/sensors
+    build: {context: ., dockerfile: docker/onboard/Dockerfile, target: sensors}
+    network_mode: service:sim
+    ipc: service:sim
+    environment:
+      ROS_DOMAIN_ID: "10"
+      GZ_PARTITION: buzz
+      BUZZ_AIRFRAME: ${BUZZ_AIRFRAME:-buzz_100}
+      BUZZ_WORLD: ${BUZZ_WORLD:-}
+    volumes:
+      - .:/buzz:ro
+      - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
+    init: true
+    cpu_shares: 4096            # the simulator must not slow the drone down: on the real one they do not share a processor
+    mem_limit: 1g
+    depends_on: [sim]
   onboard:
     image: buzz/onboard
-    build: {context: ., dockerfile: docker/onboard/Dockerfile}
-    network_mode: service:sim   # PX4 and the onboard computer share a wire on the real drone too
+    build: {context: ., dockerfile: docker/onboard/Dockerfile, target: onboard}
+    network_mode: service:sim   # PX4, the sensors and the onboard computer share a board on the real drone too
+    ipc: service:sim
     environment: {ROS_DOMAIN_ID: "10"}
     volumes:
       - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
     init: true
-    cpus: 1.0                   # onboard budget, see docs/budgets.md
+    cpus: 2.0                   # for bursts only: tests fail if the average exceeds 1 core, see docs/budgets.md
+    cpu_shares: 4096
     mem_limit: 1g
     depends_on: [sim]

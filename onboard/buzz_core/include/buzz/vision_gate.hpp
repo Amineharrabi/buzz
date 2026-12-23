@@ -1,0 +1,83 @@
+// Decides whether vision may steer the autopilot. Unreliable vision is cut off, and the autopilot then holds
+// on its flow and range sensors. When vision is good again, it is lined up with where the autopilot thinks
+// it is, so the position never jumps. Weak vision only gives height and attitude: well matched it is at most
+// 0.05 m/s wrong, but weak up to 0.18 m/s, so the flow sensor says how far the drone moved over the floor.
+#pragma once
+
+#include <deque>
+#include <optional>
+
+#include "buzz/flow_witness.hpp"
+#include "buzz/pose.hpp"
+#include "buzz/tracking_monitor.hpp"
+
+namespace buzz {
+
+struct VisionEstimate {
+  double time_s{0.0};
+  Pose pose{};
+  Vec3 velocity{};
+  bool matched_enough{false};
+  bool barely_matched{false};
+};
+
+struct VisionOutput {
+  double time_s{0.0};
+  Pose pose{};
+  Vec3 velocity{};
+  int resets{0};  // goes up by one each time vision was lined up again
+};
+
+class VisionGate {
+ public:
+  static constexpr double kCompareS = 1.0;         // movement over this time is compared with the flow sensor
+  static constexpr double kMaxDisagreementM = 0.3;  // in that time. Weak vision is usually off by 0.01, at worst 0.06
+  static constexpr double kFloorM = 0.10;           // the drone never flies this low, except to land
+  static constexpr double kCoastS = 5.0;            // so long the flow sensor alone is good enough to carry on slowly
+  static constexpr double kMaxSpeed = 3.0;          // m/s. The drone cannot fly this fast
+
+  explicit VisionGate(MonitorConfig config = {}) : monitor_(config) {}
+
+  // Returns what to send to the autopilot, or nothing while vision is not to be trusted.
+  // autopilot holds the autopilot's own recent positions, flow what the flow sensor says about recent movement.
+  std::optional<VisionOutput> on_estimate(const VisionEstimate& estimate, const PoseHistory& autopilot, const FlowWitness& flow);
+
+  // Call regularly, so that silence is noticed too.
+  Trust on_tick(double now_s, const FlowWitness& flow);
+
+  // The estimator was restarted, so its next output has nothing to do with its last one.
+  void forget() {
+    last_.reset();
+    recent_.clear();
+  }
+
+  // How far the position can be believed. A short loss of vision only makes it shaky, if the flow sensor works.
+  Trust trust() const { return coasting_ ? Trust::kShaky : monitor_.trust(); }
+  bool vision_lost() const { return monitor_.trust() == Trust::kLost; }
+  std::string_view cause() const { return monitor_.cause(); }
+  double jump_m() const { return jump_m_; }  // how far the last estimate was from the expected position
+  bool feeding() const { return feeding_; }
+  int resets() const { return resets_; }
+
+ private:
+  bool disagrees(const VisionEstimate& estimate, const FlowWitness& flow);
+  bool touched_down(double now_s, const FlowWitness& flow);
+  Vec3 lean_on_flow(const VisionEstimate& before, const VisionEstimate& now, const FlowWitness& flow);
+  void update_coasting(double now_s, const FlowWitness& flow);
+
+  TrackingMonitor monitor_;
+  bool feeding_{false};
+  double jump_m_{0.0};
+  bool started_{false};
+  bool flown_{false};
+  double down_since_s_{-1.0};
+  bool coasting_{false};
+  double lost_since_s_{-1.0};
+  int resets_{0};
+  double turn_{0.0};   // yaw from the vision frame to the autopilot frame
+  Vec3 shift_{};
+  std::optional<VisionEstimate> last_;
+  std::deque<VisionEstimate> recent_;  // the last second
+};
+
+}  // namespace buzz

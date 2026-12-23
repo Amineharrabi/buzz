@@ -20,7 +20,7 @@ case "$mode" in
     exec python3 -m sim.bench.render_bench "$gen/bench/render_bench.sdf" --mode "$render_mode" --seconds "${2:-10}" --save /run_out ;;
   sim)
     airframe="${BUZZ_AIRFRAME:-buzz_100}"
-    model="$airframe"
+    model="$airframe" truth=/truth/odometry  # PX4 must not see this topic when it flies on vision
     [ "${BUZZ_CAMERAS:-1}" = "1" ] || model="${airframe}_blind"
     step="${BUZZ_STEP_S:-0.004}"
     imu_hz=$(python3 -c "print(round(1/$step))")
@@ -45,13 +45,10 @@ case "$mode" in
     if [ "${BUZZ_CAMERAS:-1}" = "1" ]; then
       # PX4's launcher has no option for screenless rendering, but it passes this value on as arguments.
       export PX4_GZ_SIM_RENDER_ENGINE="ogre2 --headless-rendering"
-      # Gazebo renders a camera only while something listens. Real consumers replace these in M2.
-      for topic in /drone/stereo/left /drone/stereo/right /drone/tof; do
-        gz topic -e -t "$topic" >/dev/null 2>&1 &
-      done
+      # Gazebo renders a camera only while something listens. The sensor gateway does.
     fi
     if [ -n "${BUZZ_RUN_DIR:-}" ]; then
-      python3 -m sim.truth.recorder "/model/${model}_0/odometry" "$BUZZ_RUN_DIR/truth.csv" &
+      python3 -m sim.truth.recorder "$truth" "$BUZZ_RUN_DIR/truth.csv" &
     fi
     exec /opt/px4-gazebo/bin/px4 -d ;;
   *) exec "$mode" "$@" ;;

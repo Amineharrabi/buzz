@@ -3,3 +3,4 @@
 !interfaces
 !onboard
 **/__pycache__
+!config

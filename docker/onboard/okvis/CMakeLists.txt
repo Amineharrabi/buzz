@@ -1,0 +1,11 @@
+# Builds the visual-inertial part of OKVIS2-X, and our small library on top of it.
+cmake_minimum_required(VERSION 3.22)
+project(buzz_okvis LANGUAGES C CXX)
+option(WITH_BUZZ_VIO "Also build our library" OFF)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+list(PREPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/stub")
+include_directories(BEFORE "${CMAKE_CURRENT_SOURCE_DIR}/stub")
+add_subdirectory(okvis EXCLUDE_FROM_ALL)
+if(WITH_BUZZ_VIO)
+  add_subdirectory(buzz_vio)
+endif()

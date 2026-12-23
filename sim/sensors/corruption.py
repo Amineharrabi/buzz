@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 
@@ -97,17 +98,30 @@ def corrupt_ranges(scene: Scene, origin: np.ndarray, directions: np.ndarray, ran
     return out
 
 
-def corrupt_image(grey: np.ndarray, thickness: np.ndarray | None, model: CameraModel, rng: np.random.Generator) -> np.ndarray:
+@lru_cache(maxsize=8)
+def _stretch_weights(coarse: int, fine: int) -> np.ndarray:
+    """Linear interpolation from the centres of coarse cells to the centres of pixels, as a (fine, coarse) matrix."""
+    at = np.clip((np.arange(fine) + 0.5) * coarse / fine - 0.5, 0, coarse - 1)
+    low = np.minimum(at.astype(int), max(coarse - 2, 0))
+    weights = np.zeros((fine, coarse), dtype=np.float32)
+    weights[np.arange(fine), low] = 1 - (at - low)
+    if coarse > 1:
+        weights[np.arange(fine), low + 1] = at - low
+    return weights
+
+
+def corrupt_image(grey: np.ndarray, thickness: np.ndarray | None, model: CameraModel, rng: np.random.Generator, views: int = 1) -> np.ndarray:
     """Haze from dust or smoke, then automatic gain with the noise that comes with it.
 
-    Thickness is the optical depth per pixel, or None in clear air. It varies slowly, so a coarse grid
-    stretched to the image size is enough.
+    Thickness is the optical depth on a coarse grid over one view, or None in clear air. It must be stretched
+    smoothly: hard steps would stand still in the picture and tell visual odometry that the drone does too.
+    With several views, they lie side by side in the image and share the thickness and the gain.
     """
     light = grey.astype(np.float32)
     if thickness is not None:
-        rows = np.arange(grey.shape[0]) * thickness.shape[0] // grey.shape[0]
-        cols = np.arange(grey.shape[1]) * thickness.shape[1] // grey.shape[1]
-        kept = np.exp(-thickness).astype(np.float32)[rows][:, cols]
+        height, width = grey.shape[0], grey.shape[1] // views
+        rows, cols = _stretch_weights(thickness.shape[0], height), _stretch_weights(thickness.shape[1], width)
+        kept = np.tile(rows @ np.exp(-thickness).astype(np.float32) @ cols.T, (1, views))
         light = light * kept + light.mean() * (1 - kept)
     gain = min(model.max_gain, max(1.0, model.target / max(float(light.mean()), 0.1)))
     electrons = light * (model.full_well / 255)

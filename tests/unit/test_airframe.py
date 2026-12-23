@@ -79,10 +79,31 @@ def test_px4_and_gazebo_agree_on_motor_positions_and_spin(frame: Airframe) -> No
         assert (params[f"CA_ROTOR{i}_KM"] > 0) == (spin == "ccw")
 
 
+def test_px4_keeps_control_of_every_axis(frame: Airframe) -> None:
+    """PX4's ControlAllocator drops an axis if no motor's entry for it exceeds 0.05. That once cost the drone its yaw control."""
+    p = _params(px4_airframe(frame, "x"))
+    for i in range(4):
+        thrust = p[f"CA_ROTOR{i}_CT"]
+        for arm in ("PX", "PY", "KM"):
+            assert abs(thrust * p[f"CA_ROTOR{i}_{arm}"]) > 0.1
+
+
 def test_drone_never_relies_on_gps_or_compass(frame: Airframe) -> None:
     params = _params(px4_airframe(frame, "x"))
     assert params["SYS_HAS_GPS"] == params["EKF2_GPS_CTRL"] == params["SYS_HAS_MAG"] == 0
     assert "navsat" not in model_sdf(frame) and "magnetometer" not in model_sdf(frame)
+
+
+def test_motion_sensor_is_not_perfect(frame: Airframe) -> None:
+    """Without an offset and a slow wander, vision would look better in simulation than it can be on real parts."""
+    imu = ET.fromstring(model_sdf(frame)).find(".//sensor[@type='imu']/imu")
+    assert imu is not None
+    for kind, smallest in (("angular_velocity", 0.001), ("linear_acceleration", 0.01)):
+        for axis in "xyz":
+            noise = imu.find(f"{kind}/{axis}/noise")
+            assert noise is not None
+            assert float(noise.findtext("bias_stddev", "0")) >= smallest
+            assert float(noise.findtext("dynamic_bias_stddev", "0")) > 0
 
 
 def test_blind_variant_renders_nothing(tmp_path: Path) -> None:

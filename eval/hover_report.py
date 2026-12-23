@@ -9,7 +9,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 MIN_HOLD_S = 30.0
-MAX_ERROR_M = 0.15
+MAX_ERROR_M = 0.10
 LANDED_HEIGHT_M = 0.05
 
 
@@ -33,15 +33,17 @@ def _tilt_deg(qx: float, qy: float) -> float:
 def evaluate(truth: list[dict[str, float]], events: list[dict[str, object]], height_m: float = 1.0,
              min_hold_s: float = MIN_HOLD_S) -> HoverResult:
     """Errors are measured against the true takeoff point, so estimator drift counts too."""
-    phases = {str(e["phase"]): float(str(e["time_s"])) for e in events}
+    phases: dict[str, float] = {}
+    for e in events:
+        phases.setdefault(str(e["phase"]), float(str(e["time_s"])))
     failures: list[str] = []
     if "done" not in phases:
         reasons = [str(e["reason"]) for e in events if e.get("reason")]
         failures.append(f"mission did not finish: {reasons[-1] if reasons else 'no reason logged'}")
-    if "holding" not in phases or not truth:
+    if "idle" not in phases or not truth:
         failures.append("never reached the hold point" if truth else "no truth data recorded")
         return HoverResult(False, failures, 0.0, height_m, *([math.nan] * 4), len(truth))
-    start = phases["holding"]
+    start = phases["idle"]
     end = phases.get("landing", truth[-1]["time_s"])
     ground = truth[0]
     hold = [row for row in truth if start <= row["time_s"] <= end]
