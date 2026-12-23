@@ -1,0 +1,36 @@
+// Everything that crosses the radio link between the drone and the station.
+// On a stream, every message is preceded by its length as 4 bytes, lowest first.
+// Units: metres, seconds, radians. Positions are in the drone's own frame, which starts at takeoff: x along the nose, z up.
+syntax = "proto3";
+package buzz.link;
+option optimize_for = LITE_RUNTIME;  // a small library is enough on the drone
+
+message Vec3 { float x = 1; float y = 2; float z = 3; }
+message Quaternion { float w = 1; float x = 2; float y = 3; float z = 4; }
+
+// One depth picture, 56 x 43 pixels row by row. 0: nothing came back. 255: nothing within reach.
+// Anything else times 2 cm is the distance along the camera axis.
+message Scan {
+  uint32 seq = 1;         // counts up without gaps, so the station can tell what is missing
+  double time_s = 2;
+  Vec3 position = 3;      // of the drone, when the picture was taken
+  Quaternion attitude = 4;
+  bytes depth = 5;
+}
+
+message Status {
+  double time_s = 1;
+  string phase = 2;       // see NavPhase in onboard/buzz_core/include/buzz/navigator.hpp
+  string goal_result = 3;
+  string trust = 4;       // good, shaky or lost
+  string reason = 5;
+  Vec3 position = 6;
+  float yaw = 7;
+}
+
+message ToStation {
+  oneof what {
+    Scan scan = 1;
+    Status status = 2;
+  }
+}

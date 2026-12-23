@@ -9,6 +9,7 @@
   python buzz.py sim --world 7    fly in one of those buildings
   python buzz.py go --world 7     fly to a goal inside a building and back, on the drone's own vision
   python buzz.py test unit        C++ and Python unit tests, in parallel
+  python buzz.py test maps        map all buildings with made-up scans and drift, without the simulator
   python buzz.py test sim         simulated flight tests
   python buzz.py bench            camera rendering speed, CPU and GPU
   python buzz.py ci               what the pre-commit hook runs
@@ -17,6 +18,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+import os
 import subprocess
 import sys
 import time
@@ -51,6 +54,7 @@ def test_unit() -> int:
     suites = {
         "python": ["docker", "run", "--rm", "-v", f"{ROOT}:/buzz:ro", "buzz/sim", "test"],
         "c++": ["docker", "run", "--rm", "buzz/onboard", "test"],
+        "station": ["docker", "run", "--rm", "--network", "none", "-v", f"{ROOT}:/buzz:ro", "buzz/station", "-m", "pytest", "-q", "-p", "no:cacheprovider", "tests/station"],
     }
     started = time.time()
     with ThreadPoolExecutor() as pool:
@@ -103,14 +107,39 @@ def bench(modes: list[str], seconds: float) -> int:
     return 1 if failed else 0
 
 
+def test_maps(drift: float) -> int:
+    """Fast tier: map the 24 test buildings from ray-cast scans, several at a time."""
+    started, folder = time.time(), RUNS / f"{datetime.now():%Y%m%d-%H%M%S}-maps"
+    for seed in range(24):
+        world_name(seed)
+    folder.mkdir(parents=True)
+    cache = ROOT / "build" / "pictures"
+    cache.mkdir(parents=True, exist_ok=True)
+    jobs = max(2, (os.cpu_count() or 4) * 3 // 8)
+    result = run(["docker", "run", "--rm", "--network", "none", "-e", "OPENBLAS_NUM_THREADS=1", "-v", f"{ROOT}:/buzz:ro", "-v", f"{cache}:/cache", "-v", f"{folder}:/run_out",
+                  "buzz/station", "-m", "eval.map_trial", "--drift", str(drift), "--cache", "/cache", "--save", "/run_out", "--jobs", str(jobs)], timeout=1200)
+    (folder / "result.jsonl").write_text(result.stdout, encoding="utf-8")
+    maps = [json.loads(line) for line in result.stdout.splitlines()]
+    bad = [m for m in maps if m["problems"]]
+    for m in bad:
+        print(f"FAIL  {m['world']}: {'; '.join(m['problems'])}")
+    if len(maps) < 24:
+        print(f"FAIL  only {len(maps)} of 24 maps\n{result.stderr[-1500:]}")
+        return 1
+    print(f"{'FAIL' if bad else 'PASS'}  {24 - len(bad)} of 24 buildings mapped, fast tier, {drift}% drift: {100 * sum(m['walls_right'] for m in maps) / 24:.1f}% of the walls "
+          f"within 15 cm, at worst {100 * min(m['walls_right'] for m in maps):.1f}%; slowest update {max(m['insert_ms'] + m['refresh_ms'] for m in maps):.0f} ms ({time.time() - started:.0f} s)")
+    print(f"      {folder.relative_to(ROOT).as_posix()}")
+    return 1 if bad else 0
+
+
 def test_sim(group: str) -> int:
     """Hover and failure tests, and ten trips to a goal in ten different buildings."""
     return fly_all([flight for name, flights in TEST_GROUPS.items() if group in ("all", name) for flight in flights], AT_ONCE)
 
 
-def go(seeds: list[int], record: bool, truth: bool, at_once: int) -> int:
+def go(seeds: list[int], level: int, record: bool, truth: bool, at_once: int) -> int:
     """Trips to a goal and back, one per building."""
-    return fly_all([Flight(f"go-{seed:02d}", cameras=True, world=seed, go=True, record=record, truth=truth, alone=at_once == 1)
+    return fly_all([Flight(f"go-{seed:02d}" + (f"-up{level}" if level else ""), cameras=True, world=seed, go=True, level=level, record=record, truth=truth, alone=at_once == 1)
                     for seed in seeds], at_once)
 
 
@@ -142,10 +171,12 @@ def main() -> int:
     world_args.add_argument("--count", type=int, default=24)
     world_args.add_argument("--check", action="store_true", help="also compare two builds and load every world in Gazebo")
     test_args = commands.add_parser("test")
-    test_args.add_argument("suite", choices=["unit", "sim"])
-    test_args.add_argument("group", nargs="?", default="all", choices=["all", "hover", "fail", "go"], help="only one group of flight tests")
+    test_args.add_argument("suite", choices=["unit", "maps", "sim"])
+    test_args.add_argument("group", nargs="?", default="all", choices=["all", *TEST_GROUPS], help="only one group of flight tests")
+    test_args.add_argument("--drift", type=float, default=1.0, help="for maps: percent of the distance flown")
     go_args = commands.add_parser("go")
     go_args.add_argument("--world", type=int, metavar="SEED", nargs="+", default=[0])
+    go_args.add_argument("--level", type=int, default=0, help="storey of the goal, 0 is the ground floor")
     go_args.add_argument("--truth", action="store_true", help="steer by simulator truth instead of vision, to make clean recordings")
     go_args.add_argument("--record", action="store_true", help="keep the camera and IMU data for tuning visual odometry")
     go_args.add_argument("--at-once", type=int, default=1, help="flights side by side. Each needs about 4 free processor threads")
@@ -161,9 +192,9 @@ def main() -> int:
     if args.command == "worlds":
         return worlds(args.first, args.count, args.check)
     if args.command == "test":
-        return test_unit() if args.suite == "unit" else test_sim(args.group)
+        return test_unit() if args.suite == "unit" else test_maps(args.drift) if args.suite == "maps" else test_sim(args.group)
     if args.command == "go":
-        return go(args.world, args.record, args.truth, args.at_once)
+        return go(args.world, args.level, args.record, args.truth, args.at_once)
     if args.command == "bench":
         return bench(args.modes, args.seconds)
     return build(quiet=True) or test_unit()

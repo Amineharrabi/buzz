@@ -4,7 +4,7 @@ project(buzz_core CXX)
 
 add_library(buzz_core STATIC
   src/voxel_map.cpp src/planner.cpp src/trail.cpp src/tracking_monitor.cpp
-  src/path_follower.cpp src/openings.cpp src/glass_finder.cpp src/depth_rays.cpp src/navigator.cpp
+  src/path_follower.cpp src/openings.cpp src/glass_finder.cpp src/depth_rays.cpp src/scan_picker.cpp src/navigator.cpp
   src/pose.cpp src/vision_gate.cpp src/flow_witness.cpp src/gyro_offset.cpp src/mission_script.cpp)
 target_include_directories(buzz_core PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include> $<INSTALL_INTERFACE:include>)
@@ -19,7 +19,7 @@ install(EXPORT buzz_coreTargets NAMESPACE buzz:: FILE buzz_coreConfig.cmake DEST
 include(CTest)
 if(BUILD_TESTING)
   find_package(GTest REQUIRED)
-  foreach(name frames voxel_map planner trail tracking_monitor path_follower depth_rays navigator pose
+  foreach(name frames voxel_map planner trail tracking_monitor path_follower depth_rays scan_picker navigator pose
                vision_gate flow_witness gyro_offset openings glass_finder)
     add_executable(test_${name} test/test_${name}.cpp)
     target_link_libraries(test_${name} buzz_core GTest::gtest_main)

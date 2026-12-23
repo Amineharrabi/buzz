@@ -12,13 +12,17 @@ import json
 from pathlib import Path
 from typing import Any
 
-from eval.flight_report import detection_delay, judge
+from eval.flight_report import detection_delay, judge, read_truth
 from eval.goals import pick_goal, to_drone_frame
 from eval.hover_report import load_bumps, load_run
+from eval.map_picture import draw
+from eval.map_report import judge_map, levels_visited
 from sim.worldgen.metadata import load_scene
+from station.mapping.layout import load_layout
 
 Config = dict[str, Any]
 MAX_ONBOARD_CORES, MAX_ONBOARD_MB, MAX_REACTION_MS = 1.0, 1024, 50  # docs/budgets.md
+MAX_STATION_CORES, MAX_STATION_MB, MAX_UPDATE_MS = 4.0, 6144, 500
 MAX_SLOWDOWN = 3.0      # slower than this, the computer cannot run the simulator and the drone in time
 SLOWDOWN_SAMPLES = 25   # 5 s of sim/sensors/load_probe.py
 
@@ -29,7 +33,7 @@ def plan(config: Config, meta: Path | None) -> dict[str, Any]:
         return {"mission": f"launch; hold {config['hold_s']}; land", "goals": []}
     assert meta is not None
     scene = load_scene(meta)
-    goal = to_drone_frame(scene, pick_goal(scene, scene.seed))
+    goal = to_drone_frame(scene, pick_goal(scene, scene.seed, level=config.get("level", 0)))
     return {"mission": f"launch; go {goal[0]} {goal[1]} {goal[2]}; hold 2; home", "goals": [goal]}
 
 
@@ -100,6 +104,30 @@ def judge_budget(folder: Path, alone: bool) -> tuple[str, list[str]]:
     return report, failures
 
 
+def judge_station(folder: Path, meta: Path) -> tuple[list[str], list[str]]:
+    """The map the station drew during the flight against the true building, and what it cost. Returns report lines and failures."""
+    try:
+        scene, layout = load_scene(meta), load_layout(folder / "map.npz")
+        usage = json.loads((folder / "station_usage.json").read_text(encoding="utf-8"))
+        rows = [json.loads(line) for line in (folder / "station.jsonl").read_text(encoding="utf-8").splitlines()]
+        updates = sorted(row["add_ms"] + row["refresh_ms"] for row in rows)
+        update_ms = updates[int(0.99 * (len(updates) - 1))]
+    except (OSError, ValueError, KeyError, IndexError) as error:
+        return [], [f"the station saved no map ({type(error).__name__})"]
+    path = read_truth(folder / "truth.csv")[1]
+    report = judge_map(scene, layout, levels_visited(scene, path))
+    draw(scene, layout, path, folder / "map.png")
+    (folder / "map.json").write_text(json.dumps(report.as_dict(), indent=2), encoding="utf-8")
+    cores = usage["cpu_s"] / usage["seconds"]
+    lines = [f"map: {100 * report.walls_right:.1f}% of {sum(s.wall_cells for s in report.storeys)} wall cells within 15 cm, "
+             f"{100 * report.walls_found:.0f}% of the walls next to seen space found, floors at {[s.floor_z for s in layout.storeys]} m",
+             f"station used {cores:.2f} cores and {usage['peak_mb']} MB, {update_ms:.0f} ms per map update, {usage['scans']} scans"]
+    failures = [f"map: {problem}" for problem in report.problems]
+    if cores > MAX_STATION_CORES or usage["peak_mb"] > MAX_STATION_MB or update_ms > MAX_UPDATE_MS:
+        failures.append(f"over the station budget of {MAX_STATION_CORES:.0f} cores, {MAX_STATION_MB} MB or {MAX_UPDATE_MS} ms per update")
+    return lines, failures
+
+
 def slowdown(folder: Path) -> float | None:
     """How many times slower the computer was in its worst 5 s than at its best during this flight. None if unknown."""
     try:
@@ -124,6 +152,10 @@ def judge_flight(folder: Path, meta: Path | None) -> dict[str, Any]:
         report, over = judge_budget(folder, alone=config.get("alone", False))
         failures += over
         lines += [f"{report}, computer up to {slower:.1f} times slower than idle" if slower else report, *over]
+        if meta and config["go"]:
+            told, wrong = judge_station(folder, meta)
+            failures += wrong
+            lines += [*told, *wrong]
     return {"passed": not failures, "lines": lines, "overloaded": slower is not None and slower > MAX_SLOWDOWN, "slowdown": slower}
 
 

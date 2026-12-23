@@ -67,6 +67,7 @@ WORKDIR /buzz
 ENTRYPOINT ["bash", "/sensors.sh"]
 
 FROM base AS onboard
+RUN apt-get update && apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev && rm -rf /var/lib/apt/lists/*
 COPY --from=vio /opt/buzz_vio /opt/buzz_vio
 COPY --from=agent /opt/agent /opt/agent
 COPY --from=px4_msgs /opt/px4_msgs /opt/px4_msgs

@@ -10,6 +10,7 @@
 
 #include <buzz_msgs/msg/flight_status.hpp>
 #include <buzz_msgs/msg/pilot_request.hpp>
+#include <buzz_msgs/msg/scan.hpp>
 #include <buzz_msgs/msg/vision_status.hpp>
 #include <px4_msgs/msg/offboard_control_mode.hpp>
 #include <px4_msgs/msg/trajectory_setpoint.hpp>
@@ -25,6 +26,7 @@
 #include "buzz/depth_rays.hpp"
 #include "buzz/mission_script.hpp"
 #include "buzz/navigator.hpp"
+#include "buzz/scan_picker.hpp"
 #include "px4.hpp"
 
 namespace {
@@ -61,7 +63,7 @@ class PilotNode : public rclcpp::Node {
     const auto track_path = declare_parameter<std::string>("track_log", "");
     if (!track_path.empty()) {
       track_.open(track_path);
-      track_ << "time_s,x,y,z,yaw,trust,lamp,brightness,vision_ms,avoid_ms,planning_ms\n";
+      track_ << "time_s,x,y,z,yaw,trust,lamp,brightness,vision_ms,avoid_ms,planning_ms,flow_works,position_valid\n";
       plans_.open(track_path.substr(0, track_path.rfind('/') + 1) + "plans.csv");
       plans_ << "time_s,result,cells,panes,bumps,on_trail,path\n";
     }
@@ -88,6 +90,7 @@ class PilotNode : public rclcpp::Node {
     command_pub_ = create_publisher<VehicleCommand>("/fmu/in/vehicle_command", rclcpp::QoS(5));
     lamp_pub_ = create_publisher<std_msgs::msg::Float32>("/drone/lamp", 1);
     flight_pub_ = create_publisher<buzz_msgs::msg::FlightStatus>("/onboard/flight_status", 5);
+    scan_pub_ = create_publisher<buzz_msgs::msg::Scan>("/onboard/scan", rclcpp::QoS(50).reliable());
   }
 
   bool succeeded() const { return navigator_.phase() == buzz::NavPhase::kDone; }
@@ -123,7 +126,8 @@ class PilotNode : public rclcpp::Node {
 
   void on_depth(const Image& msg) {
     const auto started = std::chrono::steady_clock::now();
-    const auto pose = history_.at(buzz_onboard::seconds(msg.header.stamp));
+    const double taken_s = buzz_onboard::seconds(msg.header.stamp);
+    const auto pose = history_.at(taken_s);
     if (!pose || !buzz::is_finite(pose->position) || msg.encoding != "32FC1") return;
     camera_.width = static_cast<int>(msg.width);
     camera_.height = static_cast<int>(msg.height);
@@ -133,6 +137,20 @@ class PilotNode : public rclcpp::Node {
     navigator_.see(seen.origin, seen.rays, seen.dusty);
     act();
     avoid_ms_ = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - started).count();
+    if (state_.armed && !state_.landed) share(taken_s, *pose, seen.dusty);
+  }
+
+  // For the map on the station. The drone itself does not need it.
+  void share(double taken_s, const buzz::Pose& pose, bool dusty) {
+    const auto scan = scans_.offer(taken_s, pose, camera_, depth_, dusty);
+    if (!scan) return;
+    buzz_msgs::msg::Scan msg;
+    msg.seq = scan->seq;
+    msg.time_s = scan->time_s;
+    msg.position = {pose.position.x, pose.position.y, pose.position.z};
+    msg.attitude = {pose.attitude.w, pose.attitude.x, pose.attitude.y, pose.attitude.z};
+    msg.depth = scan->depth;
+    scan_pub_->publish(msg);
   }
 
   void on_position(const VehicleLocalPosition& msg) {
@@ -234,7 +252,7 @@ class PilotNode : public rclcpp::Node {
     const auto& p = state_.position;
     track_ << std::fixed << std::setprecision(4) << state_.time_s << ',' << p.x << ',' << p.y << ',' << p.z << ',' << state_.yaw << ','
            << buzz::to_string(trust_) << ',' << cmd.lamp << ',' << brightness_ << ',' << vision_ms_ << ',' << avoid_ms_ << ','
-           << navigator_.planning_ms() << '\n' << std::flush;
+           << navigator_.planning_ms() << ',' << state_.flow_works << ',' << state_.estimate_valid << '\n' << std::flush;
   }
 
   // Every search and the path flown after it, to see afterwards why the drone went where it went.
@@ -262,6 +280,7 @@ class PilotNode : public rclcpp::Node {
   buzz::MissionScript script_;
   buzz::Navigator navigator_;
   buzz::DepthCamera camera_{};
+  buzz::ScanPicker scans_{};
   buzz::PoseHistory history_;
   buzz::VehicleState state_{};
   std::vector<float> depth_;
@@ -287,6 +306,7 @@ class PilotNode : public rclcpp::Node {
   rclcpp::Publisher<VehicleCommand>::SharedPtr command_pub_;
   rclcpp::Publisher<std_msgs::msg::Float32>::SharedPtr lamp_pub_;
   rclcpp::Publisher<buzz_msgs::msg::FlightStatus>::SharedPtr flight_pub_;
+  rclcpp::Publisher<buzz_msgs::msg::Scan>::SharedPtr scan_pub_;
 };
 
 }  // namespace

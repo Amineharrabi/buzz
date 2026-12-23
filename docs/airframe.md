@@ -18,6 +18,8 @@ All values live in `config/airframes/buzz_100.toml`. Nothing here has been measu
 | **Total** | **75** | |
 
 The lamp is assumed to be an LED that flashes only while the cameras expose: 5 W at the peak, 0.4 W on average.
+The flow sensor has its own small LED, about 0.1 g and 0.1 W. Without it the sensor would be blind in a dark building. It
+lights the floor well up to 1 m below and usably up to 2 m. That is an assumption too.
 
 There is no spare weight. Any part that comes in heavier costs flight time.
 

@@ -25,6 +25,9 @@ struct DepthRays {
   bool dusty{false};         // too many lone echoes for clear air
 };
 
+// Dust echoes are lone close pixels. Real surfaces have neighbours at a similar distance, but a thin wire may not.
+bool lone_echo(const DepthCamera& camera, const std::vector<float>& depth, int row, int col);
+
 // depth holds distances along the camera axis in metres, row by row, NaN where nothing came back.
 DepthRays make_rays(const DepthCamera& camera, const std::vector<float>& depth, const Pose& drone);
 

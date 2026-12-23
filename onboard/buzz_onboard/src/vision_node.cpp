@@ -2,6 +2,8 @@
 #include <array>
 #include <atomic>
 #include <map>
+#include <chrono>
+#include <future>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -66,11 +68,19 @@ class VisionNode : public rclcpp::Node {
   }
 
  private:
+  // Stopping the old estimator and loading a new one takes half a second or more. That happens in the background:
+  // the flow sensor must be watched all the time, above all while vision is lost.
   void start_estimator() {
-    estimator_.reset();
     const int run = ++run_;
-    estimator_ = std::make_unique<buzz::VisualOdometry>(settings_, vocabulary_, [this, run](const buzz::OdometryEstimate& e) { on_estimate(run, e); },
-                                                         false, gyro_offset_.value());
+    starting_ = std::async(std::launch::async, [this, run, offset = gyro_offset_.value(), old = std::shared_ptr(std::move(estimator_))]() mutable {
+      old.reset();
+      return std::make_unique<buzz::VisualOdometry>(settings_, vocabulary_, [this, run](const buzz::OdometryEstimate& e) { on_estimate(run, e); },
+                                                    false, offset);
+    });
+  }
+
+  void take_started_estimator() {
+    if (starting_.valid() && starting_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) estimator_ = starting_.get();
   }
 
   // Vision starts once the gyro offset is known, or without it if the drone never stands still.
@@ -98,7 +108,8 @@ class VisionNode : public rclcpp::Node {
   void on_imu(const Imu& msg) {
     const auto& a = msg.linear_acceleration;
     const auto& w = msg.angular_velocity;
-    if (!estimator_) prepare_estimator(msg);
+    take_started_estimator();
+    if (!estimator_ && !starting_.valid()) prepare_estimator(msg);
     if (estimator_) estimator_->add_imu(stamp_ns(msg.header.stamp), {a.x, a.y, a.z}, {w.x, w.y, w.z});
     const double before = now_s_;
     now_s_ = buzz_onboard::seconds(msg.header.stamp);
@@ -116,7 +127,7 @@ class VisionNode : public rclcpp::Node {
       if (!lost) lost_since_s_ = -1.0;
       else if (lost_since_s_ < 0.0) lost_since_s_ = now_s_;
       if (now_s_ - last_status_s_ >= 0.1) publish_status();
-      restart = lost && now_s_ - lost_since_s_ > kRestartAfterS && now_s_ - last_restart_s_ > kRestartAgainS;
+      restart = lost && now_s_ - lost_since_s_ > kRestartAfterS && now_s_ - last_restart_s_ > kRestartAgainS && !starting_.valid();
       if (restart) {
         last_restart_s_ = now_s_;
         gate_.forget();
@@ -221,7 +232,7 @@ class VisionNode : public rclcpp::Node {
   std::atomic_int run_{0};
   buzz::GyroOffset gyro_offset_;
   double first_imu_s_{-1.0};
-  std::unique_ptr<buzz::VisualOdometry> estimator_;
+  std::unique_ptr<buzz::VisualOdometry> estimator_;  // empty while a new one starts
   std::mutex mutex_;  // guards everything the estimator's thread shares with the ROS callbacks
   buzz::VisionGate gate_;
   buzz::PoseHistory autopilot_;
@@ -246,6 +257,7 @@ class VisionNode : public rclcpp::Node {
   rclcpp::Subscription<SensorOpticalFlow>::SharedPtr flow_sub_;
   rclcpp::Publisher<VehicleOdometry>::SharedPtr odometry_pub_;
   rclcpp::Publisher<buzz_msgs::msg::VisionStatus>::SharedPtr status_pub_;
+  std::future<std::unique_ptr<buzz::VisualOdometry>> starting_;  // last, so that it is waited for before the rest goes
 };
 
 }  // namespace

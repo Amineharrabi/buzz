@@ -5,9 +5,10 @@ operator's chest, explores a building without GPS, maps it, and comes back by it
 
 Scouting, perception and navigation only. A heat marker on the map is the most the thermal camera does.
 
-**Status: M2, onboard autonomy.** The drone flies on its own stereo cameras and motion sensor, with no GPS, no compass and
+**Status: M3, mapping.** The drone flies on its own stereo cameras and motion sensor, with no GPS, no compass and
 no radio link. It flies to a goal inside a damaged building, avoids what it sees, notices when vision fails, and retraces
-its path home. It does not explore by itself yet; that is M4.
+its path home. The station turns the drone's depth pictures into a floor plan per storey and takes the drift out. The drone
+does not explore by itself yet; that is M4.
 
 ## Requirements
 
@@ -28,9 +29,11 @@ python buzz.py worlds        # generate 24 damaged buildings in sim/worlds/, wit
 python buzz.py sim --world 7 # start in front of building 7 instead of the empty room
 python buzz.py go --world 7  # fly to a goal in building 7 and back, on the drone's own vision
                              # add --record to keep camera and IMU data for vio_replay
+                             # add --level 1 for a goal upstairs
 python buzz.py test unit     # unit tests
-python buzz.py test sim      # 15 simulated flights, two at a time except for the two that measure CPU (about 14 minutes)
-                             # add hover, fail or go to fly only one group
+python buzz.py test maps     # map all 24 buildings without the simulator, with 1% drift (about 2 minutes, the first time 6)
+python buzz.py test sim      # 18 simulated flights, two at a time except for the two that measure CPU (about 15 minutes)
+                             # add hover, fail, go or up to fly only one group
 python buzz.py bench         # camera rendering speed
 ```
 
@@ -43,6 +46,15 @@ git config core.hooksPath .githooks
 Each flight leaves its settings, logs, true path and verdict in `eval/runs/<time>-<name>/`. `VOID` in the output means
 the simulator froze or the PC was too busy, and the flight was repeated. It says nothing about the drone. Close heavy
 programs if you see it often: two flights at a time need about eight free processor threads.
+
+### Maps
+
+Every flight with cameras also runs the station, and its folder gets `map.npz` and `map.png`: the station's floor plans with
+the true walls (blue) and the true path (red) on top. To rebuild maps from recorded flights after changing the mapping code:
+
+```
+docker run --rm -v .:/buzz:ro buzz/station -m eval.remap eval/runs/<run> eval/runs/<another run>
+```
 
 ### Tuning visual odometry
 
@@ -58,7 +70,7 @@ docker run --rm -v .:/buzz:ro -w /buzz --entrypoint python3 buzz/sim -m eval.vio
 | Folder | What it holds |
 |---|---|
 | `onboard/` | Runs on the drone. `buzz_core` holds the decisions in plain C++, `buzz_vio` wraps OKVIS2-X, `buzz_onboard` connects both to ROS 2 |
-| `station/` | Runs on the operator's computer (from M3) |
+| `station/` | Runs on the operator's computer: mapping, later exploration and the phone server. Needs no ROS |
 | `ui/` | Phone web app (from M7) |
 | `interfaces/` | Messages between the layers |
 | `sim/` | Building generator, sensor faults, drone model, truth recorder, benchmark |

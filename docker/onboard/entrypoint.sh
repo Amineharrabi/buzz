@@ -24,9 +24,13 @@ case "$mode" in
       vision=$!
     fi
     [ "$mode" = "fly" ] || set -- -p needs_vision:=false "$@"
+    # Offers scans and status to the station. The flight does not depend on it.
+    /ws/install/lib/buzz_onboard/link_node --ros-args -p record:=/run_out/link.bin &
+    link=$!
     started=$(date +%s.%N) before=$(awk '/^usage_usec/ {print $2}' /sys/fs/cgroup/cpu.stat)
     code=0
     /ws/install/lib/buzz_onboard/pilot_node --ros-args "$@" || code=$?
+    kill -TERM "$link" 2>/dev/null && wait "$link" || true  # it sends what is left first
     # What the flight cost, for docs/budgets.md. A process that is gone by now has crashed.
     vision_ticks=0
     [ -z "$vision" ] || vision_ticks=$(awk '{print $14 + $15}' "/proc/$vision/stat" 2>/dev/null || echo -1)

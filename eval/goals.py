@@ -13,6 +13,7 @@ from sim.worldgen.voxels import OUTSIDE, VOXEL, Grid
 ROOM_TO_FLY = 0.25       # clearance a goal and the way to it must have at least
 GOAL_CLEARANCE = 0.40
 NEAREST_M, FURTHEST_M = 4.0, 9.0
+UPSTAIRS_M = 16.0        # the furthest goal on an upper storey, measured along the shortest way
 
 
 def _distances(free: np.ndarray, start: tuple[int, int, int]) -> np.ndarray:
@@ -39,8 +40,8 @@ def _distances(free: np.ndarray, start: tuple[int, int, int]) -> np.ndarray:
     return steps
 
 
-def pick_goal(scene: Scene, seed: int, height: float = 1.1) -> tuple[float, float, float]:
-    """A spot on the ground floor that a 10 cm drone can reach, some metres into the building."""
+def pick_goal(scene: Scene, seed: int, height: float = 1.1, level: int = 0) -> tuple[float, float, float]:
+    """A spot that a 10 cm drone can reach, some metres into the building."""
     way, spot = Grid(scene), Grid(scene)
     for solid in scene.solids:
         way.fill(solid, ROOM_TO_FLY)
@@ -48,13 +49,13 @@ def pick_goal(scene: Scene, seed: int, height: float = 1.1) -> tuple[float, floa
     start = way.index((scene.start[0], scene.start[1], height))
     steps = _distances(~way.blocked, start)
     margin = round(OUTSIDE / VOXEL)
-    layer = start[2]
-    good = (steps[:, :, layer] * VOXEL >= NEAREST_M) & (steps[:, :, layer] * VOXEL <= FURTHEST_M) & ~spot.blocked[:, :, layer]
+    layer, furthest = way.index((scene.start[0], scene.start[1], level * scene.level_height + height))[2], UPSTAIRS_M if level else FURTHEST_M
+    good = (steps[:, :, layer] * VOXEL >= NEAREST_M) & (steps[:, :, layer] * VOXEL <= furthest) & ~spot.blocked[:, :, layer]
     good[:margin + 5] = good[-margin - 5:] = False
     good[:, :margin + 5] = good[:, -margin - 5:] = False
     cells = np.argwhere(good)
     if len(cells) == 0:
-        raise ValueError(f"seed {scene.seed}: no goal between {NEAREST_M} and {FURTHEST_M} m")
+        raise ValueError(f"seed {scene.seed}: no goal on level {level} between {NEAREST_M} and {furthest} m")
     x, y = cells[random.Random(f"goal-{seed}").randrange(len(cells))]
     return tuple(float(v) for v in way.origin + (np.array([x, y, layer]) + 0.5) * VOXEL)  # type: ignore[return-value]
 

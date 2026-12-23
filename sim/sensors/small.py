@@ -27,8 +27,9 @@ class FlowModel:
     scale_error: float = 0.02    # constant share of the reading
     max_rate: float = 7.4        # rad/s
     shortest: float = 0.08       # metres above ground, below this the floor is out of focus
-    dark: float = 2.0            # camera brightness (0-255) below which it sees nothing
+    dark: float = 2.0            # brightness of the floor, as a camera would see it (0-255), below which it sees nothing
     dim: float = 8.0             # below this it gets worse
+    own_light: float = 8.0       # brightness its own small LED adds to a floor 1 m below. Falls with the square of the height
 
 
 @dataclass(frozen=True)
@@ -48,6 +49,11 @@ def measure_range(rays: SceneRays | None, position: np.ndarray, turn: np.ndarray
     if not true <= model.longest:
         return math.nan
     return max(model.shortest, true + float(rng.normal()) * (model.noise_base + model.noise_per_metre * true))
+
+
+def floor_light(surroundings: float, height: float, model: FlowModel) -> float:
+    """Brightness of the floor below. What the forward camera sees stands in for the light in the room."""
+    return surroundings + (model.own_light / max(height, 0.05) ** 2 if math.isfinite(height) else 0.0)
 
 
 def measure_flow(velocity: np.ndarray, rate: np.ndarray, height: float, light: float, period_s: float, model: FlowModel,

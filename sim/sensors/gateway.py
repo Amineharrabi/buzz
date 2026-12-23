@@ -35,7 +35,7 @@ from std_msgs.msg import Float32
 from sim.airframes.spec import Airframe, load
 from sim.sensors.corruption import CameraModel, DepthModel, apply_panes, corrupt_image, corrupt_ranges, optical_depth
 from sim.sensors.lamp import light_fields
-from sim.sensors.small import FlowModel, RangeModel, measure_flow, measure_range
+from sim.sensors.small import FlowModel, RangeModel, floor_light, measure_flow, measure_range
 from sim.sensors.raycast import SceneRays, camera_rays
 from sim.worldgen.metadata import load_scene
 from sim.worldgen.scene import Scene
@@ -283,7 +283,8 @@ class Gateway:
     def publish_flow(self, ns: int, position: np.ndarray, turn: np.ndarray, velocity: np.ndarray, rate: np.ndarray) -> None:
         height = measure_range(self.faults.rays, position, turn, self.range_model, self.faults.rng)
         dark = self.is_failing(ns) and self.fault.kind == "darkness"
-        flow = measure_flow(velocity, rate, height, 0.0 if dark else self.light, FLOW_PERIOD_S, self.flow_model, self.faults.rng)
+        light = 0.0 if dark else floor_light(self.light, height, self.flow_model)  # "darkness" means every light fails
+        flow = measure_flow(velocity, rate, height, light, FLOW_PERIOD_S, self.flow_model, self.faults.rng)
         out = SensorOpticalFlow()
         out.timestamp = out.timestamp_sample = ns // 1000
         out.device_id = 1

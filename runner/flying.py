@@ -32,6 +32,7 @@ class Flight:
     bumps: int = 0
     world: int | None = None   # seed of a generated building, None for the empty room
     go: bool = False           # fly to a goal inside the building and back, instead of hovering
+    level: int = 0             # storey the goal is on
     fault: str = ""            # "cameras" or "darkness"
     fault_after_m: float = 1e9
     fault_for_s: float = 1e9
@@ -77,6 +78,7 @@ class Containers:
             raise RuntimeError(up.stderr[-1500:])
         if self.flight.cameras:
             self._start_sensors()
+            self._start_station()
 
     def _start_sensors(self) -> None:
         flight = self.flight
@@ -90,6 +92,16 @@ class Containers:
         started = run(self.compose("run", "-d", "-T", "--no-deps", "--name", f"{self.project}-gateway", "sensors", *args), self.env, timeout=120)
         if started.returncode != 0:
             raise RuntimeError(started.stderr[-1500:])
+
+    def _start_station(self) -> None:
+        started = run(self.compose("up", "-d", "--no-deps", "--no-recreate", "station"), self.env, timeout=120)
+        if started.returncode != 0:
+            raise RuntimeError(started.stderr[-1500:])
+
+    def finish_map(self) -> None:
+        """The station saves its map when it is told to stop."""
+        if self.flight.cameras:
+            run(self.compose("stop", "-t", "20", "station"), self.env, timeout=60)
 
     def start_onboard(self, mission: str) -> subprocess.Popen[str]:
         mode = "fly-blind" if not self.flight.cameras else "fly-truth" if self.flight.truth else "fly"
@@ -107,6 +119,7 @@ class Containers:
         if self.flight.cameras:
             gateway = run(["docker", "logs", f"{self.project}-gateway"])
             (self.folder / "sensors.log").write_text(gateway.stdout + gateway.stderr, encoding="utf-8")
+            (self.folder / "station.log").write_text(run(self.compose("logs", "--no-color", "station"), self.env).stdout, encoding="utf-8")
         run(self.compose("down", "-v", "-t", "1", "--remove-orphans"), self.env)
         leftovers = run(["docker", "ps", "-aq", "--filter", f"name={self.project}"]).stdout.split()
         if leftovers:
@@ -173,7 +186,8 @@ _starting = threading.Lock()
 def _attempt(flight: Flight) -> tuple[Path, str]:
     """Fly once. Returns the folder with the logs, and how it ended."""
     with _starting:  # folder names carry the time in seconds
-        folder = RUNS / f"{datetime.now():%Y%m%d-%H%M%S}-{flight.name}"
+        while (folder := RUNS / f"{datetime.now():%Y%m%d-%H%M%S}-{flight.name}").exists():
+            time.sleep(0.2)
         folder.mkdir(parents=True)
     world = world_name(flight.world)
     config = folder / "config.json"
@@ -193,6 +207,7 @@ def _attempt(flight: Flight) -> tuple[Path, str]:
             if onboard.poll() is None:
                 onboard.kill()
         time.sleep(1)  # let the recorder write its last lines
+        containers.finish_map()
     finally:
         containers.stop()
     return folder, state
@@ -246,6 +261,7 @@ def fly_all(flights: list[Flight], at_once: int) -> int:
 
 
 GO_SEEDS = (0, 1, 3, 4, 5, 7, 8, 9, 10, 11)
+UPSTAIRS_SEEDS = (4, 10, 22)  # goals upstairs that the drone reaches. 1, 3, 5, 13 and mostly 16 fail, see docs/decisions.md D45
 BUDGET_SEED = 1  # the building where the onboard software has the most to do
 
 TEST_GROUPS: dict[str, list[Flight]] = {
@@ -254,4 +270,5 @@ TEST_GROUPS: dict[str, list[Flight]] = {
              Flight("darkness", cameras=True, world=0, go=True, fault="darkness", fault_after_m=4.0, needs_goal=False, expect_home=False),
              Flight("dark-rooms", cameras=True, world=2, go=True)],
     "go": [Flight(f"go-{seed:02d}", cameras=True, world=seed, go=True, alone=seed == BUDGET_SEED) for seed in GO_SEEDS],
+    "up": [Flight(f"go-{seed:02d}-up1", cameras=True, world=seed, go=True, level=1) for seed in UPSTAIRS_SEEDS],
 }

@@ -13,6 +13,21 @@ constexpr double kEmptyUpTo = 1.5;
 
 }  // namespace
 
+bool lone_echo(const DepthCamera& camera, const std::vector<float>& depth, int row, int col) {
+  const auto at = [&](int r, int c) {
+    return depth[static_cast<std::size_t>(r) * static_cast<std::size_t>(camera.width) + static_cast<std::size_t>(c)];
+  };
+  const float d = at(row, col);
+  if (!(d < 1.7F)) return false;
+  int same = 0;
+  for (int r = std::max(0, row - 1); r <= std::min(camera.height - 1, row + 1); ++r) {
+    for (int c = std::max(0, col - 1); c <= std::min(camera.width - 1, col + 1); ++c) {
+      if ((r != row || c != col) && std::abs(at(r, c) - d) < 0.05F + 0.05F * d) ++same;
+    }
+  }
+  return same < 3;
+}
+
 DepthRays make_rays(const DepthCamera& camera, const std::vector<float>& depth, const Pose& drone) {
   if (depth.size() != static_cast<std::size_t>(camera.width) * static_cast<std::size_t>(camera.height)) {
     throw std::invalid_argument("depth picture has the wrong size");
@@ -20,16 +35,6 @@ DepthRays make_rays(const DepthCamera& camera, const std::vector<float>& depth, 
   const Quaternion& attitude = drone.attitude;
   const auto at = [&](int row, int col) {
     return depth[static_cast<std::size_t>(row) * static_cast<std::size_t>(camera.width) + static_cast<std::size_t>(col)];
-  };
-  // Dust echoes are lone close pixels. Real surfaces have neighbours at a similar distance.
-  const auto neighbours = [&](int row, int col, float d) {
-    int same = 0;
-    for (int r = std::max(0, row - 1); r <= std::min(camera.height - 1, row + 1); ++r) {
-      for (int c = std::max(0, col - 1); c <= std::min(camera.width - 1, col + 1); ++c) {
-        if ((r != row || c != col) && std::abs(at(r, c) - d) < 0.05F + 0.05F * d) ++same;
-      }
-    }
-    return same;
   };
   struct Pixel {
     int row, col;
@@ -47,7 +52,7 @@ DepthRays make_rays(const DepthCamera& camera, const std::vector<float>& depth, 
         silent.push_back({row, col, 1.0F, false});
         continue;
       }
-      const bool lone = d < 1.7F && neighbours(row, col, d) < 3;
+      const bool lone = lone_echo(camera, depth, row, col);
       alone += lone ? 1 : 0;
       pixels.push_back({row, col, d, lone});
     }

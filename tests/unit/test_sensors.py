@@ -9,6 +9,7 @@ import pytest
 
 from sim.sensors.corruption import CameraModel, DepthModel, corrupt_image, corrupt_ranges, optical_depth, true_ranges
 from sim.sensors.raycast import SceneRays, camera_rays
+from sim.sensors.small import FlowModel, floor_light, measure_flow
 from sim.worldgen.scene import Scene, Smoke, Solid
 
 EYE = np.array([0.0, 0.0, 1.0])
@@ -115,3 +116,22 @@ def test_haze_flattens_contrast() -> None:
     hazy = corrupt_image(stripes, np.full((5, 8), 1.0), CameraModel(), np.random.default_rng(4))
     assert hazy.shape == stripes.shape
     assert hazy.std() < 0.5 * clear.std()
+
+
+def test_the_flow_sensor_lights_the_floor_itself_but_only_nearby() -> None:
+    model, rng, still = FlowModel(), np.random.default_rng(0), np.zeros(3)
+
+    def quality(surroundings: float, height: float) -> int:
+        return measure_flow(np.array([0.3, 0.0, 0.0]), still, height, floor_light(surroundings, height, model), 0.02, model, rng).quality
+
+    assert quality(0.0, 1.0) == 255
+    assert 0 < quality(0.0, 1.9) < 100
+    assert quality(0.0, 2.5) == 0
+    assert quality(50.0, 2.5) == 255
+    assert measure_flow(still, still, 1.0, 0.0, 0.02, model, rng).quality == 0  # every light has failed
+
+
+def test_flow_is_speed_over_height() -> None:
+    model = FlowModel(noise=0.0, scale_error=0.0)
+    flow = measure_flow(np.array([0.5, 0.0, 0.0]), np.zeros(3), 2.0, 100.0, 0.02, model, np.random.default_rng(0))
+    assert flow.y == pytest.approx(0.5 / 2.0 * 0.02) and flow.x == pytest.approx(0.0)

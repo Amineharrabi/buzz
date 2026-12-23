@@ -236,3 +236,85 @@ On a busy PC vision comes too late and the drone fails for reasons it would neve
 the simulator times the same piece of work five times a second. If the PC is more than three times slower than at its
 best for 5 s, the flight is void, whether it went well or not, and is repeated at most twice. A flight that is void every
 time counts as failed. The probe knows nothing about the drone, and every report shows the measured slowdown.
+
+## D39. OctoMap as a library, and no ROS on the station
+The plan named the ROS package `octomap_mapping`. It publishes the whole map again after every scan and knows nothing
+about storeys, so the station uses the same OctoMap library directly, through 100 lines of C++ that report only the cells
+that changed. With that the station needs no ROS at all. The only thing it shares with the drone is
+`interfaces/link.proto`, which keeps the layers apart more strictly than separate ROS domains.
+
+## D40. The drone sends pictures, not maps
+A depth picture is sent when the drone has moved 30 cm, turned 15 degrees, or waited 2 s, at most five times a second.
+It is shrunk to 56x43 pixels of one byte (2 cm steps), 2.4 kB in all. A trip of 20 m takes 60 to 90 of them. Of the pixels
+that are merged, the nearer side of an edge counts, because an average would invent a surface in between.
+
+The link runs in a process of its own and keeps every scan of the flight, so a station that connects late gets them all.
+If it crashes, the drone flies on.
+
+## D41. The station takes the drift out of the map
+Without correction the drone's drift ends up in the map. The station therefore fits every scan to the surfaces it has
+mapped before and keeps one correction, a shift and a turn, with its uncertainty. Four things made it work:
+
+- **Planes fitted to 5x5 pixels.** On a plane, one over the depth is linear across the picture, so a least-squares fit
+  is exact and averages the noise away. Directions taken from neighbouring pixels alone were too noisy.
+- **Surfaces keep the place where they were first seen,** when the drift was smallest.
+- **Known floors give the height.** Before each fit, the floor in view is compared with the oldest floor mapped at the same
+  spot. That catches errors of up to 60 cm, which are too large for the fit itself (see D45).
+- **Walls as a compass.** Most walls meet at right angles. The direction of the first walls is remembered, and later
+  walls correct the heading. Surfaces turned more than about 4 degrees away are ignored, and in a building whose walls do not
+  agree on one direction the compass stays off.
+
+| 24 buildings, fast tier | Walls within 15 cm, average | Buildings above 90% |
+|---|---|---|
+| No drift, no correction | 99.2% | 24 of 24 |
+| 1% drift, no correction | 74.9% | 4 of 24 |
+| 1% drift, corrected without the wall compass | 96.5% | 22 of 24 |
+| 1% drift, corrected | 99.3% | 24 of 24 |
+| 2% drift, corrected | 99.2% | 24 of 24 |
+
+All generated buildings have right angles, so the third row is the honest expectation for a building without them.
+The correction exists only on the station. The drone keeps flying in its own frame, and the station has to translate
+goals back before it sends them.
+
+## D42. How storeys and walls are found
+A floor is a layer with at least 3 m2 of solid cells that have 60 cm of free space above, and floors are at least 2 m
+apart. A column of the map is a wall if at least half of what is known between 0.3 and 1.9 m above the floor is solid, an
+obstacle if only a little is, and a hole if there is nothing solid half a metre below the floor. Storeys get a permanent
+number, because a cellar found later would otherwise shift all the others on the phone.
+
+## D43. How a map is judged
+In the frame the drone started in, without fitting the map to the truth afterwards. At least 90% of the wall cells must be
+within 15 cm of something upright and real, every storey the drone flew on must be there, and no storey may be invented.
+The judge also reports how many of the true walls next to seen space were found. `eval/remap.py` rebuilds maps from the
+scans of earlier flights, so mapping can be improved without flying again.
+
+## D44. Two faults of M2, found in M3
+Building 10 passed the M2 tests by luck. Coming home through a dark, dusty street, the drone kept stopping, and in later
+flights it landed 0.7 m short of its start with "no position left to hold on". There were two causes:
+
+- **Restarting vision blocked the flow sensor.** The restart took half a second in the same thread. It now happens in the
+  background.
+- **The flow sensor went blind whenever the drone looked at something dark.** The simulated sensor judged the light on the
+  floor by the picture of the forward camera. That was wrong, but it pointed at a real gap: such a sensor needs light, and
+  the drone had none for it. It now has a small LED of its own (0.1 g, 0.1 W, assumed), good for about 2 m of height.
+
+The test where every light fails is unchanged: then the flow sensor is blind too, and the drone lands.
+
+## D45. What flights upstairs showed
+The plan for M3 only asks for the right storeys on the map, but the drone has to get upstairs to map them. Eight buildings
+were tried with a goal on the first storey (`python buzz.py go --world N --level 1`). The goal is reached in 4, 10
+and 22, and these three are now part of the flight tests. The others are open work for M4:
+
+- **1, 5 and 16:** the drone knows where the goal is but not where the stairs are. It looks for a gap in the ceiling right
+  below the goal, gives up when it makes no progress, and comes home. In 16 it found the stairs once in three attempts.
+- **3:** the search for a path runs out of steps before the drone has moved, and it comes home.
+- **13:** the drone climbs up the outside of the building to a first-floor window with intact glass, 4.4 m above the street.
+  That is beyond the 3.5 m reach of the sensor that looks down, so when dust took vision away, nothing was left to measure
+  movement. It landed at once, drifted 2 m and touched the glass. M4 has to keep the drone within reach of a floor
+  whenever vision is weak.
+
+The first four need exploration, which looks for stairs instead of flying straight at a goal.
+
+**The drone's own height jumps in stairwells.** When vision is lost above stairs, PX4 takes the height from the range
+sensor that looks down, and takes every step and slab edge for a change of its own height. The error reached 0.5 m in
+building 10. The station corrects its map as soon as it sees a known floor again. The drone itself does not yet.

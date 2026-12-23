@@ -50,3 +50,15 @@ services:
     cpu_shares: 4096
     mem_limit: 1g
     depends_on: [sim]
+  station:                      # its own computer: reaches the drone only over the network
+    image: buzz/station
+    build: {context: ., dockerfile: docker/station/Dockerfile}
+    command: ["-m", "station.serve", "--drone", "sim:5600", "--save", "/run_out"]
+    environment: {OPENBLAS_NUM_THREADS: "1"}
+    volumes:
+      - .:/buzz:ro
+      - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
+    init: true
+    cpus: 4.0
+    mem_limit: 6g
+    depends_on: [sim]
