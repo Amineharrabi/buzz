@@ -4,6 +4,9 @@
   python buzz.py build            build the containers
   python buzz.py sim              start the simulator with the drone in an empty room
   python buzz.py sim --fly        same, and fly the hover mission
+  python buzz.py worlds           generate 24 damaged buildings
+  python buzz.py worlds --check   same, twice, compare them, and load each one in Gazebo
+  python buzz.py sim --world 7    fly in one of those buildings
   python buzz.py test unit        C++ and Python unit tests, in parallel
   python buzz.py test sim         simulated flight tests
   python buzz.py bench            camera rendering speed, CPU and GPU
@@ -27,6 +30,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
 RUNS = ROOT / "eval" / "runs"
+WORLDS = ROOT / "sim" / "worlds"
 GPU_ARGS = ["--gpus", "all", "--device", "/dev/dxg", "-v", "/usr/lib/wsl:/usr/lib/wsl:ro", "-e", "LD_LIBRARY_PATH=/usr/lib/wsl/lib"]
 
 
@@ -99,6 +103,54 @@ class Flight:
     step_s: float = 0.004
     hold_s: float = 30.0
     bumps: int = 0
+    world: int | None = None  # seed of a generated building, None for the empty room
+
+
+def _generate(out_dir: Path, first: int, count: int) -> subprocess.CompletedProcess[str]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    return run(["docker", "run", "--rm", "--network", "none", "-v", f"{ROOT}:/buzz:ro", "-v", f"{out_dir}:/worlds", "buzz/sim",
+                "worlds", "/worlds", "--first", str(first), "--count", str(count)], timeout=600)
+
+
+def world_name(seed: int | None) -> str:
+    """Folder of a generated building, made on first use. Empty for the test room."""
+    if seed is None:
+        return ""
+    name = f"seed_{seed:04d}"
+    if not (WORLDS / name / "world.sdf").exists():
+        result = _generate(WORLDS, seed, 1)
+        if result.returncode != 0:
+            raise RuntimeError(result.stderr[-800:])
+    return name
+
+
+def worlds(first: int, count: int, check: bool) -> int:
+    """Generate buildings. With check, prove they are repeatable and that Gazebo loads them."""
+    started = time.time()
+    if not check:
+        result = _generate(WORLDS, first, count)
+        print(result.stdout if result.returncode == 0 else result.stderr[-1500:])
+        return result.returncode
+    twin = ROOT / "build" / "worlds-twin"
+    with ThreadPoolExecutor() as pool:
+        made, again = pool.map(lambda folder: _generate(folder, first, count), (WORLDS, twin))
+    if made.returncode or again.returncode:
+        print(made.stderr[-1500:] or again.stderr[-1500:])
+        return 1
+    print(made.stdout, end="")
+    same = (WORLDS / "index.json").read_bytes() == (twin / "index.json").read_bytes()
+    print(f"{'PASS' if same else 'FAIL'}  the same seeds give the same files ({time.time() - started:.0f} s)")
+    folder = RUNS / f"{datetime.now():%Y%m%d-%H%M%S}-worlds"
+    folder.mkdir(parents=True)
+    gpu = has_gpu()
+    loaded = run(["docker", "run", "--rm", *(GPU_ARGS if gpu else []), "-v", f"{ROOT}:/buzz:ro", "-v", f"{WORLDS}:/worlds:ro", "-v", f"{folder}:/run_out",
+                  "buzz/sim", "check-worlds", "/worlds", "--first", str(first), "--count", str(count), "--mode", "gpu-egl" if gpu else "cpu", "--save", "/run_out"], timeout=900)
+    (folder / "result.log").write_text(loaded.stdout + loaded.stderr, encoding="utf-8")
+    lines = loaded.stdout.strip().splitlines()
+    print("\n".join(line for line in lines[:-1] if '"problems": []' not in line) or "      no world reported a problem")
+    print(f"{'PASS' if loaded.returncode == 0 else 'FAIL'}  {lines[-1] if lines else loaded.stderr[-800:]} ({time.time() - started:.0f} s)")
+    print(f"      camera views in {folder.relative_to(ROOT).as_posix()}")
+    return 0 if same and loaded.returncode == 0 else 1
 
 
 def _wait_for_hold(folder: Path, flight: subprocess.Popen[str], limit_s: float) -> bool:
@@ -133,7 +185,7 @@ def fly(flight: Flight) -> tuple[Path, bool]:
     folder.mkdir(parents=True)
     project = f"buzz-{folder.name}"
     env = {"BUZZ_CAMERAS": "1" if flight.cameras else "0", "BUZZ_STEP_S": str(flight.step_s), "BUZZ_RECORD": "1",
-           "BUZZ_AIRFRAME": flight.airframe, "BUZZ_RUN_HOST_DIR": str(folder)}
+           "BUZZ_AIRFRAME": flight.airframe, "BUZZ_WORLD": world_name(flight.world), "BUZZ_RUN_HOST_DIR": str(folder)}
     gpu = flight.cameras and has_gpu()
     (folder / "config.json").write_text(json.dumps(asdict(flight), indent=2), encoding="utf-8")
     try:
@@ -185,8 +237,9 @@ def fly_all(flights: list[Flight], at_once: int) -> int:
 
 
 def test_sim() -> int:
-    """The M0 flight tests: a calm 30 s hover with cameras on, and recovery from being shoved."""
-    return fly_all([Flight("hover", cameras=True), Flight("hover-bumped", hold_s=28.0, bumps=3)], at_once=2)
+    """A calm hover with cameras on, recovery from being shoved, and a hover in front of a generated building."""
+    return fly_all([Flight("hover", cameras=True), Flight("hover-bumped", hold_s=28.0, bumps=3),
+                    Flight("hover-building", cameras=True, world=0)], at_once=3)
 
 
 def bench(modes: list[str], seconds: float) -> int:
@@ -204,11 +257,11 @@ def bench(modes: list[str], seconds: float) -> int:
     return 1 if failed else 0
 
 
-def sim(fly_mission: bool, cameras: bool) -> int:
+def sim(fly_mission: bool, cameras: bool, world: int | None) -> int:
     """Start the simulator in the foreground. Ctrl-C stops it."""
     if fly_mission:
-        return 0 if fly(Flight(cameras=cameras))[1] else 1
-    env = child_env({"BUZZ_CAMERAS": "1" if cameras else "0"})
+        return 0 if fly(Flight(cameras=cameras, world=world))[1] else 1
+    env = child_env({"BUZZ_CAMERAS": "1" if cameras else "0", "BUZZ_WORLD": world_name(world)})
     (RUNS / "last").mkdir(parents=True, exist_ok=True)
     gpu = cameras and has_gpu()
     try:
@@ -226,6 +279,11 @@ def main() -> int:
     sim_args = commands.add_parser("sim")
     sim_args.add_argument("--fly", action="store_true", help="fly the hover mission, then stop")
     sim_args.add_argument("--cameras", action="store_true", help="render the drone's cameras (slower)")
+    sim_args.add_argument("--world", type=int, metavar="SEED", help="start in front of a generated building instead of the empty room")
+    world_args = commands.add_parser("worlds")
+    world_args.add_argument("--first", type=int, default=0, help="first seed")
+    world_args.add_argument("--count", type=int, default=24)
+    world_args.add_argument("--check", action="store_true", help="also compare two builds and load every world in Gazebo")
     test_args = commands.add_parser("test")
     test_args.add_argument("suite", choices=["unit", "sim"])
     bench_args = commands.add_parser("bench")
@@ -236,7 +294,9 @@ def main() -> int:
     if args.command == "build":
         return build()
     if args.command == "sim":
-        return sim(args.fly, args.cameras)
+        return sim(args.fly, args.cameras, args.world)
+    if args.command == "worlds":
+        return worlds(args.first, args.count, args.check)
     if args.command == "test":
         return test_unit() if args.suite == "unit" else test_sim()
     if args.command == "bench":

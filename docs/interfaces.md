@@ -7,6 +7,7 @@
 | onboard | station | radio link, through the link simulator | `interfaces/link.proto` (M5) |
 | station | phone | WebSocket | M7 |
 | simulator | evaluator | files in `eval/runs/` | `sim/truth/recorder.py` |
+| world generator | sensor models, evaluator | `sim/worlds/*/meta.json`, schema version 1 | `sim/worldgen/metadata.py` |
 
 Units are metres, seconds and radians. Positions are ENU. Simulator truth never enters domain 10 or 20.
 

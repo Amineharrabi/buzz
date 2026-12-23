@@ -10,6 +10,7 @@ services:
       BUZZ_AIRFRAME: ${BUZZ_AIRFRAME:-buzz_100}
       BUZZ_CAMERAS: ${BUZZ_CAMERAS:-1}
       BUZZ_STEP_S: ${BUZZ_STEP_S:-0.004}
+      BUZZ_WORLD: ${BUZZ_WORLD:-}   # a folder name in sim/worlds, empty for the test room
       BUZZ_RUN_DIR: ${BUZZ_RECORD:+/run_out}
     volumes:
       - .:/buzz:ro

@@ -54,3 +54,15 @@ message delays do not shrink with simulated time. Tests save time by running sid
 ## D14. Light-drone tuning
 PX4's defaults made the 75 g drone sit for 6 s before lifting and creep into its final height. Takeoff ramp, height
 gain and position gains are now part of the airframe spec. Hover starts 3 s after arming.
+
+## D15. Our own building generator
+Existing ones make intact offices or caves. We need collapsed floors, glass, wires and a truth file that matches the
+world exactly, so the generator is ours. It uses only Python and NumPy. Details are in [worlds.md](worlds.md).
+
+## D16. Glass is not rendered
+Gazebo's depth camera sees glass as a wall and ignores visibility masks, which is the reverse of a real infrared
+sensor. Glass is solid for collisions only, and `sim/sensors/` adds the few returns a real sensor gets.
+
+## D17. Muted wall textures
+The first textures had strong random patches, which would have made visual odometry look better than it is.
+Walls now have stains, grain and cracks at the contrast of real plaster, and about one room in four is plain paint.
