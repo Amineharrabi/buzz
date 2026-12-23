@@ -1,0 +1,3 @@
+#!/bin/sh
+# Local CI: builds the containers and runs every unit test before a commit.
+exec python buzz.py ci

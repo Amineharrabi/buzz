@@ -1,0 +1,11 @@
+OffboardControlMode.msg
+TrajectorySetpoint.msg
+VehicleCommand.msg
+VehicleCommandAck.msg
+VehicleLandDetected.msg
+VehicleLocalPosition.msg
+VehicleOdometry.msg
+VehicleStatus.msg
+BatteryStatus.msg
+FailsafeFlags.msg
+EstimatorStatusFlags.msg

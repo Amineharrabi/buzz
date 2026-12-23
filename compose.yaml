@@ -1,0 +1,29 @@
+# Three isolated ROS domains keep the layers honest: 10 onboard, 20 station, 30 ground truth.
+# Only the link simulator (M5) will ever join 10 and 20.
+name: buzz
+services:
+  sim:
+    image: buzz/sim
+    build: {context: ., dockerfile: docker/sim/Dockerfile}
+    environment:
+      ROS_DOMAIN_ID: "10"
+      BUZZ_AIRFRAME: ${BUZZ_AIRFRAME:-buzz_100}
+      BUZZ_CAMERAS: ${BUZZ_CAMERAS:-1}
+      BUZZ_STEP_S: ${BUZZ_STEP_S:-0.004}
+      BUZZ_RUN_DIR: ${BUZZ_RECORD:+/run_out}
+    volumes:
+      - .:/buzz:ro
+      - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
+    init: true
+    mem_limit: 4g
+  onboard:
+    image: buzz/onboard
+    build: {context: ., dockerfile: docker/onboard/Dockerfile}
+    network_mode: service:sim   # PX4 and the onboard computer share a wire on the real drone too
+    environment: {ROS_DOMAIN_ID: "10"}
+    volumes:
+      - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
+    init: true
+    cpus: 1.0                   # onboard budget, see docs/budgets.md
+    mem_limit: 1g
+    depends_on: [sim]

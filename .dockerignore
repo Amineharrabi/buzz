@@ -1,0 +1,5 @@
+*
+!docker
+!interfaces
+!onboard
+**/__pycache__

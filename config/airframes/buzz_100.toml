@@ -1,0 +1,60 @@
+# 10 cm target airframe. Every value marked (assumed) is a placeholder until hardware exists.
+# The reasoning behind each number is in docs/airframe.md.
+name = "buzz_100"
+px4_airframe_id = 22100
+
+[geometry]
+outer_width_m = 0.100      # requirement: 10 cm max, propeller guards included
+prop_diameter_m = 0.045
+guard_thickness_m = 0.0010
+guard_gap_m = 0.0010
+body_height_m = 0.035      # (assumed)
+
+[mass]
+takeoff_kg = 0.075         # (assumed) budget in docs/airframe.md
+rotor_kg = 0.0006          # (assumed) one propeller and motor bell
+gyration_width_m = 0.070   # (assumed) width of the equivalent solid box, for inertia
+
+[propulsion]
+max_thrust_per_motor_n = 0.392   # (assumed) 40 g per motor
+max_speed_rad_s = 5000.0         # (assumed) about 48,000 rpm
+idle_speed_rad_s = 500.0
+torque_to_thrust_m = 0.005       # (assumed)
+spin_up_s = 0.020                # (assumed)
+spin_down_s = 0.030              # (assumed)
+drag_per_rotor = 1.65e-6         # (assumed) N per (rad/s * m/s)
+
+[power]
+battery_wh = 3.5                 # (assumed) 25 g pack at 140 Wh/kg
+usable_fraction = 0.8
+propulsion_efficiency = 0.25     # (assumed) figure of merit x motor x ESC
+electronics_w = 5.0              # (assumed) compute, cameras, radio
+
+[control]                        # PX4 gains, starting from the Crazyflie airframe
+rate_p = 0.045
+rate_i = 0.10
+rate_d = 0.0010
+yaw_rate_p = 0.10
+yaw_rate_i = 0.05
+attitude_p = 8.0
+position_p = 1.5
+velocity_p = 3.0
+height_p = 2.0
+climb_rate_p = 6.0
+takeoff_ramp_s = 0.8
+spool_up_s = 0.5
+max_tilt_deg = 25.0
+max_speed_xy_m_s = 1.5
+max_speed_z_m_s = 0.7
+
+[cameras]
+stereo_baseline_m = 0.050
+stereo_width_px = 640
+stereo_height_px = 400
+stereo_hz = 30
+stereo_hfov_rad = 1.50
+tof_width_px = 224
+tof_height_px = 172
+tof_hz = 15
+tof_hfov_rad = 1.85
+tof_range_m = 5.0
