@@ -9,12 +9,16 @@ corridor, the uncertainty of the correction keeps the drone's own estimate.
 from __future__ import annotations
 
 import math
+from collections import deque
 from dataclasses import dataclass, replace
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from station.mapping.scan import Camera, Scan, surface
+
+
+SQRT_HALF = math.sqrt(0.5)  # the level drift goes both ways
 
 
 @dataclass(frozen=True)
@@ -32,7 +36,14 @@ class AlignerConfig:
     least_matches: int = 80
     floor_reach_m: float = 0.6       # storeys are metres apart, so a known floor this close in height is the same floor
     shift_sigma: tuple[float, float] = (0.004, 0.015)      # drift per scan, and per metre flown
+    height_part: float = 0.33        # height drifts this much of what the level position does
     turn_sigma: tuple[float, float] = (0.0008, 0.0025)     # the same for the heading, in radians
+    lost_below: float = 0.6          # if fewer of the points next to known walls lie on them, the position may have jumped
+    jump_m: float = 0.3              # then look this far around for a better fit,
+    jump_better: float = 0.2         # and believe it if so many more of the points fit
+    hint_s: float = 3.0              # the drone corrects itself on its own map. Compare how far both think it moved in this time.
+    hint_m: float = 0.12             # If they disagree by more, try the drone's answer too,
+    hint_better: float = 0.2         # and believe it if so many more of the points fit
     right_angles: bool = True        # use that most walls of most buildings stand at right angles to each other
 
 
@@ -179,13 +190,16 @@ class Aligner:
         self.spread = np.diag([1e-4, 1e-4, 1e-4, 1e-5]) * 0.01  # covariance of shift at the drone, and heading
         self.last: np.ndarray | None = None
         self.matched = 0.0  # share of the last scan's points that lie on known surfaces
+        self.agreed = 1.0   # the same, but only of the points close to a wall that faces the same way. New rooms do not
+        # lower it, and floors do not hide a jump sideways
+        self.lately: deque[tuple[float, np.ndarray, np.ndarray]] = deque()  # time, and the place on this map and on the drone's
 
     def align(self, scan: Scan) -> Scan:
         """The scan with its pose corrected. Also remembers its surfaces."""
         points, normals = surface(scan, self.camera)
         at = np.array(scan.position)
-        self._drift_since(at)
-        self.correction = self._fit(points, normals, at)
+        self._drift_since(at, scan.drift_m)
+        self.correction = self._fit_with_a_hint(points, normals, at, scan)
         turn = _yaw_matrix(self.correction.yaw)
         self.surfaces.add(points @ turn.T + self.correction.shift, normals @ turn.T)
         if self.config.right_angles:
@@ -193,8 +207,8 @@ class Aligner:
         self.last = at
         return self.correction.scan(scan)
 
-    def _drift_since(self, at: np.ndarray) -> None:
-        """The correction gets less certain with every metre flown."""
+    def _drift_since(self, at: np.ndarray, drift_m: float) -> None:
+        """The correction gets less certain with every metre flown, and much more so where the drone had lost its vision."""
         if self.last is None:
             return
         c = self.config
@@ -203,7 +217,7 @@ class Aligner:
         carry = np.eye(4)
         carry[0, 3], carry[1, 3] = -step[1], step[0]
         shift, turn = c.shift_sigma[0] + c.shift_sigma[1] * far, c.turn_sigma[0] + c.turn_sigma[1] * far
-        self.spread = carry @ self.spread @ carry.T + np.diag([shift**2] * 3 + [turn**2])
+        self.spread = carry @ self.spread @ carry.T + np.diag([shift**2 + (part * drift_m) ** 2 for part in (SQRT_HALF, SQRT_HALF, c.height_part)] + [turn**2])
 
     def _height_above_known_floor(self, points: np.ndarray, normals: np.ndarray, places: np.ndarray, facing: np.ndarray) -> float:
         """How far the floor in view lies above the floor that was mapped at the same spot first. 0 if there is no clear answer.
@@ -231,12 +245,59 @@ class Aligner:
         agree = np.mean(np.abs(above - middle) < 0.05)
         return middle if agree > 0.6 and 0.08 < abs(middle) < self.config.floor_reach_m else 0.0
 
+    def _fit_with_a_hint(self, points: np.ndarray, normals: np.ndarray, at: np.ndarray, scan: Scan) -> Correction:
+        """The drone's position can jump further than any search around it reaches. On its own map the drone sees that many times
+        a second, so its answer is worth a try when nothing here fits any more."""
+        c, before, spread = self.config, self.correction, self.spread.copy()
+        alone = self._fit_even_after_a_jump(points, normals, at)
+        if scan.own_map is None:
+            return alone
+        own, here = np.array(scan.own_map), alone.point(scan.position)
+        while self.lately and self.lately[0][0] < scan.time_s - c.hint_s:
+            self.lately.popleft()
+        best = alone
+        if self.lately:
+            _, was_here, was_own = self.lately[0]
+            hint = was_here + own - was_own
+            if np.linalg.norm(hint - here) > c.hint_m:
+                best = self._better_from(hint, alone, before, spread, points, normals, at)
+        self.lately.append((scan.time_s, best.point(scan.position), own))
+        return best
+
+    def _better_from(self, hint: np.ndarray, alone: Correction, before: Correction, spread: np.ndarray, points: np.ndarray, normals: np.ndarray,
+                     at: np.ndarray) -> Correction:
+        """The fit that starts at the hint, if clearly more points agree with it. Otherwise the one that was found alone."""
+        c, found = self.config, (self.matched, self.agreed, self.spread)
+        shift = hint - _yaw_matrix(before.yaw) @ at
+        self.correction = Correction(before.yaw, (float(shift[0]), float(shift[1]), float(shift[2])))
+        self.spread = spread + np.diag([c.hint_m**2, c.hint_m**2, (c.hint_m * c.height_part) ** 2, 0.0])
+        hinted = self._fit(points, normals, at)
+        self.correction = before
+        if self.matched > found[0] + c.hint_better:
+            return hinted
+        self.matched, self.agreed, self.spread = found
+        return alone
+
+    def _fit_even_after_a_jump(self, points: np.ndarray, normals: np.ndarray, at: np.ndarray) -> Correction:
+        """When vision comes back after it was lost, the drone's position can jump within a second, and the drone does not notice."""
+        c, spread = self.config, self.spread.copy()
+        calm = self._fit(points, normals, at)
+        matched, agreed, settled = self.matched, self.agreed, self.spread
+        if agreed >= c.lost_below:
+            return calm
+        self.spread = spread + np.diag([c.jump_m**2, c.jump_m**2, (c.jump_m * c.height_part) ** 2, 0.0])
+        jumped = self._fit(points, normals, at)
+        if self.agreed >= max(c.lost_below, agreed + c.jump_better) and self.matched > matched:
+            return jumped
+        self.matched, self.agreed, self.spread = matched, agreed, settled
+        return calm
+
     def _fit(self, points: np.ndarray, normals: np.ndarray, at: np.ndarray) -> Correction:
         """Least squares between the drone's own estimate and the known surfaces, a few rounds with a shrinking reach."""
         c = self.config
         start = np.append(self.correction.point(tuple(at)), self.correction.yaw)  # where the drone is on the map
         places, facing = self.surfaces.near(start[:3], 6.5)
-        self.matched = 0.0
+        self.matched, self.agreed = 0.0, 1.0
         if len(places) < c.least_matches or len(points) < c.least_matches:
             return self.correction
         if wrong_height := self._height_above_known_floor((points - at) @ _yaw_matrix(start[3]).T + start[:3], normals, places, facing):
@@ -257,8 +318,12 @@ class Aligner:
             known = near < len(places)
             near = np.where(known, near, 0)
             off = np.einsum("nkj,nkj->nk", facing[near], moved[:, None] - places[near])
-            fits = known & (np.einsum("nkj,nj->nk", facing[near], looks) > c.same_way) & (np.abs(off) < reach)
+            alike = known & (np.einsum("nkj,nj->nk", facing[near], looks) > c.same_way)
+            fits = alike & (np.abs(off) < reach)
             some = np.flatnonzero(fits.any(axis=1))
+            walls = alike.any(axis=1) & (np.abs(looks[:, 2]) < 0.3)
+            close = np.count_nonzero(walls)
+            self.agreed = np.count_nonzero(walls & fits.any(axis=1)) / close if close >= c.least_matches else 1.0
             if len(some) < c.least_matches:
                 return self.correction
             best = fits[some].argmax(axis=1)  # the nearest one that fits

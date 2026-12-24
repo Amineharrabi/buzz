@@ -139,6 +139,7 @@ double Planner::cost_of(const VoxelMap& map, const std::vector<Vec3>& path) cons
 
 // Counts height like the search does. Otherwise the search would look through every other floor first.
 double Planner::at_least(const Cell& c) const {
+  if (guided_) return config_.overview_weight * overview_.cost(c);
   return config_.heuristic_weight * std::hypot(c.x - to_.x, c.y - to_.y, config_.climb_factor * (c.z - to_.z));
 }
 
@@ -157,6 +158,7 @@ void Planner::begin(const VoxelMap& map, const Vec3& start, const Vec3& goal) {
   open_ = {};
   expansions_ = 0;
   refused_.reset();
+  guided_ = false;
   Cell from = map.cell(start);
   to_ = map.cell(goal);
   goal_moved_ = map.blocked(to_);
@@ -170,17 +172,39 @@ void Planner::begin(const VoxelMap& map, const Vec3& start, const Vec3& goal) {
     round_ = 0;
   }
   ++round_;
+  from_cell_ = from;
   reach(map, from, 0.0, kStart);
+}
+
+// The way first leads far away from the goal, or there is none. The overview tells which, and what direction to look in.
+void Planner::start_over_with_overview(const VoxelMap& map) {
+  guided_ = true;
+  overview_.begin(map, from_cell_, to_, {config_.unknown_cost, config_.crowding_cost, config_.climb_factor});
+  open_ = {};
+  expansions_ = 0;
+  if (round_ == UINT16_MAX) {
+    seen_.assign(seen_.size(), 0);
+    round_ = 0;
+  }
+  ++round_;
 }
 
 std::optional<PlanResult> Planner::advance(const VoxelMap& map, int expansions, std::vector<Vec3>& path) {
   path.clear();
   if (refused_) return refused_;
+  if (!guided_ && expansions_ >= config_.plain_expansions) start_over_with_overview(map);
+  if (guided_ && !overview_.done()) {
+    expansions -= overview_.advance(map, expansions);
+    if (!overview_.done()) return std::nullopt;
+    if (!overview_.reaches_start()) return PlanResult::kNoPath;
+    reach(map, from_cell_, 0.0, kStart);
+  }
   std::array<double, 26> length{};  // of each move, in voxels
   for (std::size_t m = 0; m < length.size(); ++m) {
     length[m] = std::sqrt(moves()[m].level_steps + moves()[m].height_steps * config_.climb_factor * config_.climb_factor);
   }
-  for (const int stop = expansions_ + expansions; !open_.empty();) {
+  const int stop = expansions_ + (guided_ ? expansions : std::min(expansions, config_.plain_expansions - expansions_));
+  while (!open_.empty()) {
     const Open now = open_.top();
     if (now.cell == to_) {
       path = square_up(map, straighten(map, trace_back(map)));
@@ -220,7 +244,9 @@ std::vector<Vec3> Planner::trace_back(const VoxelMap& map) const {
 
 PlanResult Planner::plan(const VoxelMap& map, const Vec3& start, const Vec3& goal, std::vector<Vec3>& path) {
   begin(map, start, goal);
-  return *advance(map, config_.max_expansions + 1, path);
+  for (;;) {
+    if (const auto result = advance(map, config_.max_expansions + 1, path)) return *result;
+  }
 }
 
 }  // namespace buzz

@@ -5,3 +5,4 @@
 **/__pycache__
 !config
 !station
+!sim/fastsim/pilot.cpp

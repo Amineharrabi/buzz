@@ -8,17 +8,20 @@
 #include <string_view>
 #include <vector>
 
+#include "buzz/overview.hpp"
 #include "buzz/voxel_map.hpp"
 
 namespace buzz {
 
 struct PlannerConfig {
+  int plain_expansions{60000};     // a search that takes longer than this starts again with an overview of the whole map
   int max_expansions{600000};      // keeps the worst case bounded: about 5 s in portions of 2000
   double unknown_cost{2.5};        // flying where nothing has been seen yet costs more: it may be a dead end, or glass
   double crowding_cost{3.0};
   double climb_factor{4.0};        // a metre up or down counts as this many: rather a detour than a hole in the ceiling
   double goal_tolerance_m{0.5};    // a blocked goal moves to the nearest free spot this close
   double heuristic_weight{2.0};    // paths may cost up to this many times the best one, but the search is much quicker
+  double overview_weight{1.5};     // the same for a search with an overview
 };
 
 enum class PlanResult { kFound, kStartBlocked, kGoalBlocked, kNoPath, kGaveUp };
@@ -41,9 +44,13 @@ class Planner {
   PlanResult plan(const VoxelMap& map, const Vec3& start, const Vec3& goal, std::vector<Vec3>& path);
 
   int cells_searched() const { return expansions_; }  // in the last search
+  bool used_overview() const { return guided_; }
 
   // What flying a path costs, in the same terms the search uses. Infinite if something is in the way.
   double cost_of(const VoxelMap& map, const std::vector<Vec3>& path) const;
+
+  // The same way with fewer corners, never closer to anything than before.
+  std::vector<Vec3> straighten(const VoxelMap& map, const std::vector<Vec3>& path) const;
 
  private:
   struct Open {
@@ -52,16 +59,18 @@ class Planner {
     bool operator<(const Open& other) const { return estimate > other.estimate; }
   };
   double weight(const VoxelMap& map, const Cell& c) const;  // per metre through this cell
+  void start_over_with_overview(const VoxelMap& map);
   double at_least(const Cell& c) const;  // estimated cost from here to the goal
   void reach(const VoxelMap& map, const Cell& c, double cost, std::uint8_t via);
   std::vector<Vec3> trace_back(const VoxelMap& map) const;
   // Move a blocked cell to the closest free one. If it must be in sight, nothing solid may lie in between.
   bool nearest_free(const VoxelMap& map, Cell& c, double radius_m, bool in_sight) const;
-  std::vector<Vec3> straighten(const VoxelMap& map, const std::vector<Vec3>& path) const;
 
   PlannerConfig config_;
+  Overview overview_;
+  bool guided_{false};  // by the overview
   Vec3 start_{}, goal_{};
-  Cell to_{};
+  Cell from_cell_{}, to_{};
   bool goal_moved_{false};
   std::optional<PlanResult> refused_;  // start or goal blocked, known before searching
   int expansions_{0};

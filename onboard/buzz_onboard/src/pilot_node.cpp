@@ -20,6 +20,7 @@
 #include <px4_msgs/msg/vehicle_odometry.hpp>
 #include <px4_msgs/msg/vehicle_status.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/battery_state.hpp>
 #include <sensor_msgs/msg/image.hpp>
 #include <std_msgs/msg/float32.hpp>
 
@@ -40,6 +41,7 @@ using px4_msgs::msg::VehicleLandDetected;
 using px4_msgs::msg::VehicleLocalPosition;
 using px4_msgs::msg::VehicleOdometry;
 using px4_msgs::msg::VehicleStatus;
+using sensor_msgs::msg::BatteryState;
 using sensor_msgs::msg::Image;
 
 constexpr float kNaN = std::numeric_limits<float>::quiet_NaN();
@@ -63,7 +65,7 @@ class PilotNode : public rclcpp::Node {
     const auto track_path = declare_parameter<std::string>("track_log", "");
     if (!track_path.empty()) {
       track_.open(track_path);
-      track_ << "time_s,x,y,z,yaw,trust,lamp,brightness,vision_ms,avoid_ms,planning_ms,flow_works,position_valid\n";
+      track_ << "time_s,x,y,z,yaw,trust,lamp,brightness,vision_ms,avoid_ms,planning_ms,flow_works,position_valid,charge,way_home_m,seconds_left,map_x,map_y,map_z\n";
       plans_.open(track_path.substr(0, track_path.rfind('/') + 1) + "plans.csv");
       plans_ << "time_s,result,cells,panes,bumps,on_trail,path\n";
     }
@@ -84,6 +86,9 @@ class PilotNode : public rclcpp::Node {
         [this](VehicleLocalPosition::ConstSharedPtr msg) { on_position(*msg); });
     vision_sub_ = create_subscription<VisionStatus>("/onboard/vision", 5, [this](VisionStatus::ConstSharedPtr msg) { on_vision(*msg); });
     depth_sub_ = create_subscription<Image>("/drone/tof", rclcpp::QoS(1).best_effort(), [this](Image::ConstSharedPtr msg) { on_depth(*msg); });
+    battery_sub_ = create_subscription<BatteryState>("/drone/battery", rclcpp::QoS(5).best_effort(), [this](BatteryState::ConstSharedPtr msg) {
+      navigator_.see_battery(buzz_onboard::seconds(msg->header.stamp), static_cast<double>(msg->voltage) * -static_cast<double>(msg->current), msg->percentage);
+    });
     request_sub_ = create_subscription<PilotRequest>("/onboard/request", 5, [this](PilotRequest::ConstSharedPtr msg) { on_request(*msg); });
     mode_pub_ = create_publisher<OffboardControlMode>("/fmu/in/offboard_control_mode", qos);
     setpoint_pub_ = create_publisher<TrajectorySetpoint>("/fmu/in/trajectory_setpoint", qos);
@@ -110,17 +115,29 @@ class PilotNode : public rclcpp::Node {
     vision_ = msg.trust == "good" ? buzz::Trust::kGood : msg.trust == "shaky" ? buzz::Trust::kShaky : buzz::Trust::kLost;
     state_.flow_works = msg.flow_works;
     navigator_.see_brightness(msg.brightness);
+    if (const double slid = msg.slid_m - slid_m_; slid > 0.0) {
+      slid_m_ = msg.slid_m;
+      navigator_.see_slide(slid);
+      scans_.see_slide(slid);
+    }
   }
 
+  // Every message proves that the station is there. Requests are carried out once, and never out of order.
   void on_request(const PilotRequest& msg) {
+    navigator_.hear_station(state_.time_s);
+    if (msg.kind == PilotRequest::HEARTBEAT || (msg.id != 0 && msg.id <= request_id_)) return;
     bool accepted = false;
     switch (msg.kind) {
       case PilotRequest::LAUNCH: accepted = navigator_.launch(); break;
-      case PilotRequest::GO_TO: accepted = navigator_.go_to({msg.goal[0], msg.goal[1], msg.goal[2]}); break;
+      case PilotRequest::GO_TO: accepted = navigator_.fly_to({msg.goal[0], msg.goal[1], msg.goal[2]}, msg.yaw); break;
       case PilotRequest::GO_HOME: accepted = navigator_.go_home(); break;
       case PilotRequest::LAND: accepted = navigator_.land(); break;
+      case PilotRequest::RESUME: accepted = navigator_.resume(); break;
       default: break;
     }
+    if (msg.id != 0) request_id_ = msg.id;
+    accepted_ = accepted;
+    last_status_s_ = -1.0;  // answer at once
     if (!accepted) RCLCPP_WARN(get_logger(), "refused request %d in phase %s", msg.kind, std::string(buzz::to_string(navigator_.phase())).c_str());
   }
 
@@ -142,13 +159,16 @@ class PilotNode : public rclcpp::Node {
 
   // For the map on the station. The drone itself does not need it.
   void share(double taken_s, const buzz::Pose& pose, bool dusty) {
-    const auto scan = scans_.offer(taken_s, pose, camera_, depth_, dusty);
+    const auto scan = scans_.offer(taken_s, pose, camera_, depth_, dusty, trust_);
     if (!scan) return;
     buzz_msgs::msg::Scan msg;
     msg.seq = scan->seq;
     msg.time_s = scan->time_s;
     msg.position = {pose.position.x, pose.position.y, pose.position.z};
     msg.attitude = {pose.attitude.w, pose.attitude.x, pose.attitude.y, pose.attitude.z};
+    msg.drift_m = static_cast<float>(scan->drift_m);
+    const auto own = navigator_.fix().to_map(pose.position);
+    msg.own_map = {own.x, own.y, own.z};
     msg.depth = scan->depth;
     scan_pub_->publish(msg);
   }
@@ -182,12 +202,14 @@ class PilotNode : public rclcpp::Node {
       lamp_pub_->publish(lamp);
     }
     const auto result = navigator_.goal_result();
-    const bool changed = cmd.phase != last_phase_ || result != last_result_ || trust_ != last_trust_;
+    const auto cause = navigator_.home_cause();
+    const bool changed = cmd.phase != last_phase_ || result != last_result_ || trust_ != last_trust_ || cause != last_cause_;
     if (changed || state_.time_s - last_status_s_ >= 0.2) publish_status(cmd);
     if (track_.is_open() && state_.time_s - last_track_s_ >= 0.1) log_track(cmd);
     if (changed) {
       last_phase_ = cmd.phase;
       last_result_ = result;
+      last_cause_ = cause;
       last_trust_ = trust_;
       log_event(cmd);
     }
@@ -235,6 +257,12 @@ class PilotNode : public rclcpp::Node {
     msg.goal_result = std::string(buzz::to_string(navigator_.goal_result()));
     msg.trust = std::string(buzz::to_string(trust_));
     msg.reason = std::string(cmd.reason);
+    msg.home_cause = std::string(buzz::to_string(navigator_.home_cause()));
+    msg.request_id = request_id_;
+    msg.accepted = accepted_;
+    msg.charge = navigator_.charge();
+    msg.way_home_m = navigator_.way_home_m();
+    msg.seconds_left = navigator_.seconds_left();
     msg.position = {state_.position.x, state_.position.y, state_.position.z};
     msg.target = {target.x, target.y, target.z};
     msg.yaw = state_.yaw;
@@ -250,9 +278,12 @@ class PilotNode : public rclcpp::Node {
     last_track_s_ = state_.time_s;
     log_plan();
     const auto& p = state_.position;
+    const auto on_map = navigator_.fix().to_map(p);  // corrected on the drone's own map
     track_ << std::fixed << std::setprecision(4) << state_.time_s << ',' << p.x << ',' << p.y << ',' << p.z << ',' << state_.yaw << ','
            << buzz::to_string(trust_) << ',' << cmd.lamp << ',' << brightness_ << ',' << vision_ms_ << ',' << avoid_ms_ << ','
-           << navigator_.planning_ms() << ',' << state_.flow_works << ',' << state_.estimate_valid << '\n' << std::flush;
+           << navigator_.planning_ms() << ',' << state_.flow_works << ',' << state_.estimate_valid << ','
+           << navigator_.charge() << ',' << navigator_.way_home_m() << ',' << navigator_.seconds_left() << ','
+           << on_map.x << ',' << on_map.y << ',' << on_map.z << '\n' << std::flush;
   }
 
   // Every search and the path flown after it, to see afterwards why the drone went where it went.
@@ -274,7 +305,7 @@ class PilotNode : public rclcpp::Node {
                 p.x, p.y, p.z, std::string(cmd.reason).c_str());
     if (!log_) return;
     log_ << "{\"time_s\":" << state_.time_s << ",\"phase\":\"" << phase << "\",\"goal\":\"" << result << "\",\"trust\":\"" << trust
-         << "\",\"lamp\":" << cmd.lamp << ",\"reason\":\"" << cmd.reason << "\",\"position\":[" << p.x << "," << p.y << "," << p.z << "]}" << std::endl;
+         << "\",\"lamp\":" << cmd.lamp << ",\"home_cause\":\"" << buzz::to_string(navigator_.home_cause()) << "\",\"charge\":" << navigator_.charge() << ",\"reason\":\"" << cmd.reason << "\",\"position\":[" << p.x << "," << p.y << "," << p.z << "]}" << std::endl;
   }
 
   buzz::MissionScript script_;
@@ -291,15 +322,19 @@ class PilotNode : public rclcpp::Node {
   double vision_time_s_{-1.0};
   uint64_t stamp_us_{0};
   double last_command_s_{-1.0}, last_status_s_{-1.0}, last_lamp_{0.0}, last_track_s_{-1.0};
-  double avoid_ms_{0.0}, vision_ms_{0.0}, brightness_{0.0};
+  double avoid_ms_{0.0}, vision_ms_{0.0}, brightness_{0.0}, slid_m_{0.0};
   buzz::NavPhase last_phase_{buzz::NavPhase::kAborted};
   buzz::GoalResult last_result_{buzz::GoalResult::kNone};
+  buzz::HomeCause last_cause_{buzz::HomeCause::kNone};
+  uint32_t request_id_{0};  // the newest one answered
+  bool accepted_{false};
   rclcpp::Subscription<VehicleStatus>::SharedPtr status_sub_;
   rclcpp::Subscription<VehicleLandDetected>::SharedPtr land_sub_;
   rclcpp::Subscription<VehicleOdometry>::SharedPtr odometry_sub_;
   rclcpp::Subscription<VehicleLocalPosition>::SharedPtr position_sub_;
   rclcpp::Subscription<VisionStatus>::SharedPtr vision_sub_;
   rclcpp::Subscription<Image>::SharedPtr depth_sub_;
+  rclcpp::Subscription<BatteryState>::SharedPtr battery_sub_;
   rclcpp::Subscription<PilotRequest>::SharedPtr request_sub_;
   rclcpp::Publisher<OffboardControlMode>::SharedPtr mode_pub_;
   rclcpp::Publisher<TrajectorySetpoint>::SharedPtr setpoint_pub_;

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "buzz/depth_rays.hpp"
+#include "buzz/drift.hpp"
 #include "buzz/pose.hpp"
 
 namespace buzz {
@@ -27,6 +28,7 @@ struct Scan {
   std::uint32_t seq{0};       // counts up without gaps
   double time_s{0.0};
   Pose pose{};
+  double drift_m{0.0};        // how far the position may have drifted since the previous scan
   std::vector<std::uint8_t> depth;
 };
 
@@ -34,8 +36,12 @@ class ScanPicker {
  public:
   explicit ScanPicker(const ScanConfig& config = {}) : config_(config) {}
 
-  // depth as for make_rays, dusty as it found out. Empty if this picture adds too little.
-  std::optional<Scan> offer(double time_s, const Pose& pose, const DepthCamera& camera, const std::vector<float>& depth, bool dusty);
+  // depth as for make_rays, dusty as it found out. Empty if this picture adds too little. Offer every picture, because
+  // trust is added up in between: vision may be lost and back before the next scan is due.
+  std::optional<Scan> offer(double time_s, const Pose& pose, const DepthCamera& camera, const std::vector<float>& depth, bool dusty, Trust trust);
+
+  // The position has slid away by about this much, on top of what is usual.
+  void see_slide(double metres) { drift_.slide(metres); }
 
  private:
   bool worth_sending(double time_s, const Pose& pose) const;
@@ -44,6 +50,7 @@ class ScanPicker {
   std::uint32_t next_{0};
   double last_s_{-1e9};
   Pose last_{};
+  DriftMeter drift_;
 };
 
 }  // namespace buzz

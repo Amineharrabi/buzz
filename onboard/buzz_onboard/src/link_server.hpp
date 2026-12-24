@@ -1,4 +1,4 @@
-// Offers the drone's messages to the station over TCP. The flight never waits for it.
+// Offers the drone's messages to the station over TCP, and passes on what the station says. The flight never waits for it.
 #pragma once
 
 #include <arpa/inet.h>
@@ -12,6 +12,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
+#include <functional>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -32,7 +33,8 @@ inline std::string framed(const std::string& message) {
 // Of the status only the newest counts.
 class LinkServer {
  public:
-  explicit LinkServer(std::uint16_t port) {
+  // heard is called on another thread with every message from the station.
+  LinkServer(std::uint16_t port, std::function<void(const std::string&)> heard) : heard_(std::move(heard)) {
     listener_ = ::socket(AF_INET, SOCK_STREAM, 0);
     const int yes = 1;
     ::setsockopt(listener_, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
@@ -82,7 +84,11 @@ class LinkServer {
       const timeval patience{2, 0};
       ::setsockopt(station, SOL_SOCKET, SO_SNDTIMEO, &patience, sizeof patience);
       { std::lock_guard lock(mutex_); connected_ = true; sent_ = 0; }
-      while (!stop_ && send_next(station)) {}
+      std::atomic<bool> gone{false};
+      std::thread reader([&] { listen_to(station); gone = true; });
+      while (!stop_ && !gone && send_next(station)) {}
+      ::shutdown(station, SHUT_RDWR);  // which also ends the reader
+      reader.join();
       { std::lock_guard lock(mutex_); connected_ = false; }
       ::close(station);
     }
@@ -105,6 +111,30 @@ class LinkServer {
     return true;
   }
 
+  // Until the station is gone or talks nonsense.
+  void listen_to(int station) {
+    constexpr std::uint32_t kLongest = 4096;
+    std::string size(4, '\0'), message;
+    while (receive(station, size)) {
+      std::uint32_t n = 0;
+      for (std::size_t i = 0; i < 4; ++i) n |= static_cast<std::uint32_t>(static_cast<unsigned char>(size[i])) << (8 * i);
+      if (n > kLongest) return;
+      message.resize(n);
+      if (!receive(station, message)) return;
+      heard_(message);
+    }
+  }
+
+  static bool receive(int station, std::string& into) {
+    std::size_t done = 0;
+    while (done < into.size()) {
+      const auto n = ::recv(station, into.data() + done, into.size() - done, 0);
+      if (n <= 0) return false;
+      done += static_cast<std::size_t>(n);
+    }
+    return true;
+  }
+
   static bool send_all(int station, const std::string& data) {
     std::size_t done = 0;
     while (done < data.size()) {
@@ -115,6 +145,7 @@ class LinkServer {
     return true;
   }
 
+  std::function<void(const std::string&)> heard_;
   int listener_{-1};
   std::atomic<bool> stop_{false};
   bool connected_{false};

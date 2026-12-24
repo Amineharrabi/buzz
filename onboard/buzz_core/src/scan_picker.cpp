@@ -36,14 +36,16 @@ bool ScanPicker::worth_sending(double time_s, const Pose& pose) const {
          angle_between(pose.attitude, last_.attitude) >= config_.turned_rad;
 }
 
-std::optional<Scan> ScanPicker::offer(double time_s, const Pose& pose, const DepthCamera& camera, const std::vector<float>& depth, bool dusty) {
+std::optional<Scan> ScanPicker::offer(double time_s, const Pose& pose, const DepthCamera& camera, const std::vector<float>& depth, bool dusty,
+                                      Trust trust) {
   const int block = camera.width / config_.width;
   if (block < 1 || block * config_.width != camera.width || block * config_.height != camera.height ||
       depth.size() != static_cast<std::size_t>(camera.width) * static_cast<std::size_t>(camera.height)) {
     throw std::invalid_argument("the depth picture does not divide into scan pixels");
   }
+  drift_.move(pose.position, trust);
   if (!worth_sending(time_s, pose)) return std::nullopt;
-  Scan out{next_++, time_s, pose, {}};
+  Scan out{next_++, time_s, pose, drift_.take(), {}};
   out.depth.reserve(static_cast<std::size_t>(config_.width) * static_cast<std::size_t>(config_.height));
   std::vector<float> values;
   for (int row = 0; row < camera.height; row += block) {

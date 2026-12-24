@@ -4,6 +4,12 @@ string phase               # see NavPhase in onboard/buzz_core/include/buzz/navi
 string goal_result         # none, active, reached, unreachable or interrupted
 string trust               # how far the position can be believed: good, shaky or lost
 string reason              # why the pilot gave up on what it was asked to do, empty otherwise
+string home_cause          # why it is on its way home: none, asked, link_lost, vision or battery
+uint32 request_id          # the newest request it has answered
+bool accepted              # and the answer
+float64 charge             # of the battery, 0 to 1
+float64 seconds_left       # it could still hover here before it has to go home
+float64 way_home_m
 float64[3] position
 float64[3] target
 float64 yaw

@@ -19,6 +19,7 @@ struct VisionEstimate {
   Vec3 velocity{};
   bool matched_enough{false};
   bool barely_matched{false};
+  double age_s{0.0};  // since the picture was taken
 };
 
 struct VisionOutput {
@@ -31,10 +32,13 @@ struct VisionOutput {
 class VisionGate {
  public:
   static constexpr double kCompareS = 1.0;         // movement over this time is compared with the flow sensor
-  static constexpr double kMaxDisagreementM = 0.3;  // in that time. Weak vision is usually off by 0.01, at worst 0.06
+  static constexpr double kMaxDisagreementM = 0.2;  // in that time. Weak vision is usually off by 0.01, at worst 0.06
+  static constexpr double kLongS = 3.0;             // vision can call itself good and still slide away slowly,
+  static constexpr double kMaxSlideM = 0.35;        // so this is the limit over a longer time of good vision
   static constexpr double kFloorM = 0.10;           // the drone never flies this low, except to land
   static constexpr double kCoastS = 5.0;            // so long the flow sensor alone is good enough to carry on slowly
   static constexpr double kMaxSpeed = 3.0;          // m/s. The drone cannot fly this fast
+  static constexpr double kTooOldS = 0.35;          // the autopilot throws away what is older than 0.4 s (EKF2_DELAY_MAX)
 
   explicit VisionGate(MonitorConfig config = {}) : monitor_(config) {}
 
@@ -58,9 +62,12 @@ class VisionGate {
   double jump_m() const { return jump_m_; }  // how far the last estimate was from the expected position
   bool feeding() const { return feeding_; }
   int resets() const { return resets_; }
+  // How far the position has slid away in all, before vision was cut off for that.
+  double slid_m() const { return slid_m_; }
 
  private:
-  bool disagrees(const VisionEstimate& estimate, const FlowWitness& flow);
+  bool disagrees(const VisionEstimate& estimate, bool good, const FlowWitness& flow);
+  double gap_since(double from_s, const VisionEstimate& now, const FlowWitness& flow) const;
   bool touched_down(double now_s, const FlowWitness& flow);
   Vec3 lean_on_flow(const VisionEstimate& before, const VisionEstimate& now, const FlowWitness& flow);
   void update_coasting(double now_s, const FlowWitness& flow);
@@ -68,6 +75,9 @@ class VisionGate {
   TrackingMonitor monitor_;
   bool feeding_{false};
   double jump_m_{0.0};
+  double gap_m_{0.0};         // between vision and the flow sensor at the moment
+  double slid_m_{0.0};
+  double good_since_s_{-1.0};
   bool started_{false};
   bool flown_{false};
   double down_since_s_{-1.0};
@@ -77,7 +87,7 @@ class VisionGate {
   double turn_{0.0};   // yaw from the vision frame to the autopilot frame
   Vec3 shift_{};
   std::optional<VisionEstimate> last_;
-  std::deque<VisionEstimate> recent_;  // the last second
+  std::deque<VisionEstimate> recent_;  // the last kLongS seconds
 };
 
 }  // namespace buzz

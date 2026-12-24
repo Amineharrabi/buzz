@@ -52,8 +52,8 @@ services:
     depends_on: [sim]
   station:                      # its own computer: reaches the drone only over the network
     image: buzz/station
-    build: {context: ., dockerfile: docker/station/Dockerfile}
-    command: ["-m", "station.serve", "--drone", "sim:5600", "--save", "/run_out"]
+    build: {context: ., dockerfile: docker/station/Dockerfile, target: station}
+    command: -m station.serve --drone sim:5600 --save /run_out ${BUZZ_STATION_ARGS:-}
     environment: {OPENBLAS_NUM_THREADS: "1"}
     volumes:
       - .:/buzz:ro
@@ -62,3 +62,8 @@ services:
     cpus: 4.0
     mem_limit: 6g
     depends_on: [sim]
+  fast:                         # the fast tier: no PX4, no Gazebo, many missions at once
+    image: buzz/fast
+    build: {context: ., dockerfile: docker/station/Dockerfile, target: fast}
+    network_mode: none
+    profiles: [tools]

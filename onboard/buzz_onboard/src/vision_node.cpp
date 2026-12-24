@@ -181,7 +181,8 @@ class VisionNode : public rclcpp::Node {
     in.barely_matched = e.tracking == buzz::Tracking::kWeak;
     ++seen_[in.matched_enough ? 0 : in.barely_matched ? 1 : 2];
     const std::lock_guard lock(mutex_);
-    latency_ms_ = (now_s_ - in.time_s) * 1e3;
+    in.age_s = now_s_ - in.time_s;
+    latency_ms_ = in.age_s * 1e3;
     const auto out = gate_.on_estimate(in, autopilot_, flow_);
     was_good_ = was_good_ || !gate_.vision_lost();
     log_loss();
@@ -218,6 +219,7 @@ class VisionNode : public rclcpp::Node {
     msg.trust = std::string(buzz::to_string(gate_.trust()));
     msg.feeding = gate_.feeding();
     msg.flow_works = flow_.works(now_s_);
+    msg.slid_m = gate_.slid_m();
     msg.resets = gate_.resets();
     msg.restarts = restarts_;
     msg.brightness = brightness_;

@@ -14,7 +14,8 @@ import numpy as np
 import pytest
 from scenes import CAMERA, scan_box
 
-from station.link import BrokenStream, from_file, messages, to_scan
+from station.commander import Kind, Request
+from station.link import HEARTBEAT, BrokenStream, from_file, messages, pack, to_scan
 from station.mapping.layout import load_layout
 from station.serve import Station, listen
 
@@ -31,9 +32,9 @@ def scan_message(seq: int) -> bytes:
     return struct.pack("<I", len(body)) + body
 
 
-def status_message(phase: str) -> bytes:
+def status_message(phase: str, request_id: int = 0, home_cause: str = "none") -> bytes:
     out = link_pb2.ToStation()
-    out.status.phase = phase
+    out.status.phase, out.status.request_id, out.status.accepted, out.status.home_cause = phase, request_id, True, home_cause
     body = out.SerializeToString()
     return struct.pack("<I", len(body)) + body
 
@@ -79,3 +80,41 @@ def test_a_reconnect_neither_loses_nor_repeats_a_scan(tmp_path: Path) -> None:
     assert [json.loads(line)["seq"] for line in (tmp_path / "station.jsonl").read_text().splitlines()] == list(range(8))
     assert len(load_layout(tmp_path / "map.npz").storeys) == 1
     assert json.loads((tmp_path / "station_usage.json").read_text())["scans"] == 8
+
+
+def test_a_request_keeps_its_meaning_on_the_way() -> None:
+    body = pack(Request(7, Kind.GO_TO, (1.0, -2.0, 0.5), 0.0))
+    assert struct.unpack("<I", body[:4])[0] == len(body) - 4
+    request = link_pb2.ToDrone.FromString(body[4:]).request
+    assert (request.id, request.kind, request.goal.y, request.HasField("yaw")) == (7, link_pb2.Request.GO_TO, -2.0, True)
+    assert not link_pb2.ToDrone.FromString(pack(Request(8, Kind.GO_HOME))[4:]).request.HasField("yaw")
+    assert len(HEARTBEAT) < 10
+    for kind in Kind:  # the names on both sides must match, or a RECALL becomes something else
+        assert link_pb2.ToDrone.FromString(pack(Request(1, kind))[4:]).request.kind == link_pb2.Request.Kind.Value(kind.name)
+
+
+def test_the_station_is_heard_all_the_time_and_recalls_the_drone(tmp_path: Path) -> None:
+    server = socket.create_server(("127.0.0.1", 0))
+    stop, station = threading.Event(), Station(tmp_path)
+    listener = threading.Thread(target=listen, args=(station, "127.0.0.1", server.getsockname()[1], stop))
+    listener.start()
+    drone, _ = server.accept()
+    drone.settimeout(5.0)
+    drone.sendall(status_message("going"))
+
+    def heard() -> link_pb2.Request:
+        size = struct.unpack("<I", drone.recv(4, socket.MSG_WAITALL))[0]
+        return link_pb2.ToDrone.FromString(drone.recv(size, socket.MSG_WAITALL)).request
+
+    assert [heard().kind for _ in range(3)] == [link_pb2.Request.HEARTBEAT] * 3
+    station.commander.recall()
+    while (request := heard()).kind == link_pb2.Request.HEARTBEAT:
+        pass
+    assert request.kind == link_pb2.Request.GO_HOME and request.id == 1
+    drone.sendall(status_message("returning", request.id, "asked"))
+    assert [heard().kind for _ in range(4)] == [link_pb2.Request.HEARTBEAT] * 4  # it does not repeat itself
+    stop.set()
+    listener.join()
+    drone.close()
+    server.close()
+    assert json.loads((tmp_path / "requests.jsonl").read_text().splitlines()[0])["kind"] == "go_home"

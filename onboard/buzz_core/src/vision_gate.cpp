@@ -1,5 +1,7 @@
 #include "buzz/vision_gate.hpp"
 
+#include <algorithm>
+
 namespace buzz {
 namespace {
 
@@ -13,14 +15,26 @@ std::optional<Vec3> flow_minus_vision(const VisionEstimate& from, const VisionEs
 
 }  // namespace
 
-bool VisionGate::disagrees(const VisionEstimate& estimate, const FlowWitness& flow) {
+// How far vision and the flow sensor have moved apart since then. 0 if that is too short ago to tell, or without flow.
+double VisionGate::gap_since(double from_s, const VisionEstimate& now, const FlowWitness& flow) const {
+  const auto then = std::find_if(recent_.begin(), recent_.end(), [&](const VisionEstimate& e) { return e.time_s >= from_s - 0.01; });
+  if (then == recent_.end() || now.time_s - then->time_s < 0.6 * kCompareS) return 0.0;
+  const auto gap = flow_minus_vision(*then, now, flow);
+  return gap ? norm_xy(*gap) : 0.0;
+}
+
+// The longer test is only for good vision. While vision is weak, the drone follows the flow sensor anyway.
+bool VisionGate::disagrees(const VisionEstimate& estimate, bool good, const FlowWitness& flow) {
+  const double now = estimate.time_s;
   recent_.push_back(estimate);
-  while (recent_.front().time_s < estimate.time_s - kCompareS - 0.01) recent_.pop_front();
+  while (recent_.front().time_s < now - kLongS - 0.01) recent_.pop_front();
+  if (!good) good_since_s_ = -1.0;
+  else if (good_since_s_ < 0.0) good_since_s_ = now;
   if (norm(estimate.velocity) > kMaxSpeed) return true;
-  const VisionEstimate& then = recent_.front();
-  if (estimate.time_s - then.time_s < 0.6 * kCompareS) return false;  // too short to tell
-  const auto gap = flow_minus_vision(then, estimate, flow);
-  return gap && norm_xy(*gap) > kMaxDisagreementM;
+  const double quick = gap_since(now - kCompareS, estimate, flow);
+  const double slow = good ? gap_since(std::max(now - kLongS, good_since_s_), estimate, flow) : 0.0;
+  gap_m_ = std::max(quick, slow);
+  return quick > kMaxDisagreementM || slow > kMaxSlideM;
 }
 
 // Before takeoff vision must work on the floor too. After landing it only makes the position wander.
@@ -60,7 +74,9 @@ void VisionGate::update_coasting(double now_s, const FlowWitness& flow) {
 }
 
 std::optional<VisionOutput> VisionGate::on_estimate(const VisionEstimate& estimate, const PoseHistory& autopilot, const FlowWitness& flow) {
-  TrackingInput input{estimate.matched_enough, estimate.barely_matched, 0.0, false, false};
+  // The autopilot may not have used an old picture at all, so it never counts as more than weak.
+  const bool any = estimate.matched_enough || estimate.barely_matched, old = estimate.age_s > kTooOldS;
+  TrackingInput input{estimate.matched_enough && !old, any, 0.0, false, false};
   if (last_) {
     const double dt = estimate.time_s - last_->time_s;
     const Vec3 v = last_->velocity;
@@ -70,9 +86,11 @@ std::optional<VisionOutput> VisionGate::on_estimate(const VisionEstimate& estima
   if (!is_finite(estimate.pose.position) || !is_finite(estimate.velocity)) return std::nullopt;  // silence will be noticed
   const std::optional<VisionEstimate> before = last_;
   last_ = estimate;
-  input.disagrees = disagrees(estimate, flow);
+  input.disagrees = disagrees(estimate, input.matched_enough, flow);
   input.on_floor = touched_down(estimate.time_s, flow);
+  const bool trusted = !vision_lost();
   monitor_.on_estimate(estimate.time_s, input);
+  if (trusted && vision_lost() && cause() == "disagreement") slid_m_ += gap_m_;
   update_coasting(estimate.time_s, flow);
   if (vision_lost()) {
     feeding_ = false;

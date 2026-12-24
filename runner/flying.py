@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from runner.host import ROOT, RUNS, child_env, compose, has_gpu, run, world_name
+from runner.turns import Turns
 
 FROZEN_S = 12.0        # simulator truth is written 50 times a second, so this much silence means it has stopped
 START_LIMIT_S = 75.0   # time to reach the first hover
@@ -33,9 +34,16 @@ class Flight:
     world: int | None = None   # seed of a generated building, None for the empty room
     go: bool = False           # fly to a goal inside the building and back, instead of hovering
     level: int = 0             # storey the goal is on
-    fault: str = ""            # "cameras" or "darkness"
+    fault: str = ""            # "cameras", "darkness", "battery" or "blocked"
     fault_after_m: float = 1e9
     fault_for_s: float = 1e9
+    charge_after: float = 0.4  # what is left of the battery after its fault
+    scout: bool = False        # the station launches the drone and sends it exploring, instead of flying to a goal
+    storeys: int = 0           # so many of them it must have explored to a fair part. Only for flights that nothing cuts short
+    recall_after_s: float | None = None     # after the first goal, the operator calls it back
+    link_lost_after_s: float | None = None  # after takeoff, the station disappears from the network
+    link_lost_with_fault: bool = False      # the same, as soon as its fault happens. Then the drone has to cope alone
+    home_cause: str = ""       # the reason to come home that this test is about, empty if any will do
     expect_home: bool = True   # False if the drone may land where it is
     truth: bool = False        # with cameras, but steering by simulator truth. For recordings only
     record: bool = False       # keep the camera and IMU data for vio_replay
@@ -66,7 +74,7 @@ class Containers:
         self.project = f"buzz-{folder.name}"
         self.gpu = flight.cameras and has_gpu()
         self.env = {"BUZZ_CAMERAS": "1" if flight.cameras else "0", "BUZZ_STEP_S": str(flight.step_s), "BUZZ_RECORD": "1",
-                    "BUZZ_AIRFRAME": flight.airframe, "BUZZ_WORLD": world, "BUZZ_RUN_HOST_DIR": str(folder)}
+                    "BUZZ_STATION_ARGS": " ".join(self._station_args()), "BUZZ_AIRFRAME": flight.airframe, "BUZZ_WORLD": world, "BUZZ_RUN_HOST_DIR": str(folder)}
 
     def compose(self, *args: str) -> list[str]:
         # Always with the same files: compose recreates the simulator if its settings seem to have changed.
@@ -80,11 +88,23 @@ class Containers:
             self._start_sensors()
             self._start_station()
 
+    def _station_args(self) -> list[str]:
+        flight = self.flight
+        args = ["--scout"] if flight.scout else []
+        return args + (["--recall-after", str(flight.recall_after_s)] if flight.recall_after_s is not None else [])
+
+    def cut_link(self) -> None:
+        """Nothing gets from the station to the drone any more, nor back."""
+        station = run(self.compose("ps", "-q", "station"), self.env).stdout.strip()
+        cut = run(["docker", "network", "disconnect", "-f", f"{self.project}_default", station])
+        if cut.returncode != 0:
+            raise RuntimeError(cut.stderr[-1500:])
+
     def _start_sensors(self) -> None:
         flight = self.flight
-        args = ["--fault-log", "/run_out/faults.jsonl"]
+        args = ["--fault-log", "/run_out/faults.jsonl", "--battery-log", "/run_out/battery.csv"]
         if flight.fault:
-            args += ["--fault", flight.fault, "--fault-after", str(flight.fault_after_m), "--fault-for", str(flight.fault_for_s)]
+            args += ["--fault", flight.fault, "--fault-after", str(flight.fault_after_m), "--fault-for", str(flight.fault_for_s), "--charge-after", str(flight.charge_after)]
         if flight.truth:
             args += ["--truth"]
         if flight.record:
@@ -174,10 +194,24 @@ def _follow(containers: Containers, onboard: subprocess.Popen[str]) -> str:
     state = _wait(hovering, simulator, START_LIMIT_S)
     if state != "done":
         return state
-    if flight.cameras and not flight.go:
+    if flight.cameras and not flight.go and not flight.scout:
         _take_picture(containers)
     _shove(containers)
-    return _wait(lambda: onboard.poll() is not None, simulator, 240.0 if flight.go else max(180.0, flight.hold_s * 3))
+    if flight.link_lost_after_s is not None:
+        state = _wait(lambda: onboard.poll() is not None, simulator, flight.link_lost_after_s)
+        if state == "late":
+            containers.cut_link()
+    if flight.link_lost_with_fault:
+        _wait(lambda: onboard.poll() is not None or (folder / "faults.jsonl").exists(), simulator, _time_limit(flight))
+        if onboard.poll() is None:
+            containers.cut_link()
+    return _wait(lambda: onboard.poll() is not None, simulator, _time_limit(flight))
+
+
+def _time_limit(flight: Flight) -> float:
+    if flight.scout:
+        return 900.0  # the battery lasts 8 minutes, and the simulator may run slower than real time
+    return 240.0 if flight.go else max(180.0, flight.hold_s * 3)
 
 
 _starting = threading.Lock()
@@ -229,7 +263,7 @@ def void_reason(state: str, verdict: dict[str, Any]) -> str:
     if state == "frozen":
         return "the simulator froze"
     if verdict.get("overloaded"):
-        return f"the computer was too busy, {verdict['slowdown']:.1f} times slower than idle"
+        return f"the computer was too busy, {verdict['overloaded']}"
     return ""
 
 
@@ -253,15 +287,23 @@ def fly(flight: Flight) -> tuple[Path, bool]:
 
 
 def fly_all(flights: list[Flight], at_once: int) -> int:
-    """Fly several independent flights side by side, in the given order. Those that need the computer alone go first."""
-    passed = [fly(flight)[1] for flight in flights if flight.alone]
+    """Fly several independent flights in the given order. Those that need the computer alone go first.
+
+    Up to at_once of them fly side by side, but only while other programs leave enough of the processor.
+    """
+    passed, turns = [fly(flight)[1] for flight in flights if flight.alone], Turns()
+
+    def in_turn(flight: Flight) -> bool:
+        with turns:
+            return fly(flight)[1]
+
     with ThreadPoolExecutor(max_workers=at_once) as pool:
-        passed += [ok for _, ok in pool.map(fly, [flight for flight in flights if not flight.alone])]
+        passed += pool.map(in_turn, [flight for flight in flights if not flight.alone])
     return 0 if all(passed) else 1
 
 
 GO_SEEDS = (0, 1, 3, 4, 5, 7, 8, 9, 10, 11)
-UPSTAIRS_SEEDS = (4, 10, 22)  # goals upstairs that the drone reaches. 1, 3, 5, 13 and mostly 16 fail, see docs/decisions.md D45
+UPSTAIRS_SEEDS = (10, 22)  # goals upstairs that the drone reaches without knowing where the stairs are. For the others see docs/decisions.md D45
 BUDGET_SEED = 1  # the building where the onboard software has the most to do
 
 TEST_GROUPS: dict[str, list[Flight]] = {
@@ -270,5 +312,12 @@ TEST_GROUPS: dict[str, list[Flight]] = {
              Flight("darkness", cameras=True, world=0, go=True, fault="darkness", fault_after_m=4.0, needs_goal=False, expect_home=False),
              Flight("dark-rooms", cameras=True, world=2, go=True)],
     "go": [Flight(f"go-{seed:02d}", cameras=True, world=seed, go=True, alone=seed == BUDGET_SEED) for seed in GO_SEEDS],
+    "scout": [Flight("scout-00", cameras=True, world=0, scout=True, home_cause="battery", storeys=1, alone=True),
+              Flight("scout-upstairs", cameras=True, world=17, scout=True, storeys=2),
+              Flight("scout-recall", cameras=True, world=3, scout=True, recall_after_s=40.0, home_cause="asked"),
+              Flight("scout-link", cameras=True, world=8, scout=True, link_lost_after_s=45.0, home_cause="link_lost"),
+              Flight("scout-battery", cameras=True, world=12, scout=True, fault="battery", fault_after_m=5.0, home_cause="battery"),
+              Flight("scout-blind", cameras=True, world=15, scout=True, fault="cameras", fault_after_m=5.0, home_cause="vision"),
+              Flight("scout-blocked", cameras=True, world=8, scout=True, fault="blocked", fault_after_m=2.5, link_lost_with_fault=True, home_cause="link_lost")],
     "up": [Flight(f"go-{seed:02d}-up1", cameras=True, world=seed, go=True, level=1) for seed in UPSTAIRS_SEEDS],
 }

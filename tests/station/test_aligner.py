@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -29,6 +30,38 @@ def test_takes_out_a_slow_drift(right_angles: bool) -> None:
     assert raw > 0.4 and left < 0.06
     assert aligner.correction.yaw == pytest.approx(-0.0006 * 79, abs=math.radians(0.6))
     assert aligner.matched > 0.8
+
+
+def test_finds_its_place_again_after_the_position_jumped() -> None:
+    """Vision came back and put the drone 36 cm from where it is, without a hint that anything is wrong."""
+    aligner = Aligner(CAMERA)
+    for i in range(40):
+        at, yaw = (-1.0 + 0.05 * i, 0.5, 1.2), 0.15 * i
+        told = ((at[0] + 0.2, at[1] - 0.3, at[2]), yaw) if i >= 20 else (at, yaw)
+        aligner.align(scan_box(i, at, yaw, HALL, told, noise=0.01))
+    assert np.linalg.norm(aligner.correction.point(told[0]) - at) < 0.05
+
+
+@pytest.mark.parametrize("told_by_the_drone", [True, False])
+def test_follows_the_drone_over_a_jump_that_is_too_far_to_search(told_by_the_drone: bool) -> None:
+    """Flying past the edge of a stair once moved the position by 0.7 m. The drone found itself on its own map at once."""
+    aligner = Aligner(CAMERA)
+    for i in range(40):
+        at, yaw = (-1.0 + 0.05 * i, 0.5, 1.2), 0.15 * i
+        told = ((at[0] + 0.5, at[1] - 0.6, at[2]), yaw) if i >= 20 else (at, yaw)
+        scan = scan_box(i, at, yaw, HALL, told, noise=0.01)
+        aligner.align(replace(scan, own_map=(at[0] + 0.04, at[1] - 0.03, at[2])) if told_by_the_drone else scan)
+    off = float(np.linalg.norm(aligner.correction.point(told[0]) - at))
+    assert off < 0.05 if told_by_the_drone else off > 0.3
+
+
+def test_does_not_follow_a_drone_that_is_wrong_about_itself() -> None:
+    aligner = Aligner(CAMERA)
+    for i in range(40):
+        at, yaw = (-1.0 + 0.05 * i, 0.5, 1.2), 0.15 * i
+        lost = 0.5 if i >= 20 else 0.0
+        aligner.align(replace(scan_box(i, at, yaw, HALL, noise=0.01), own_map=(at[0] + lost, at[1] - lost, at[2])))
+    assert np.linalg.norm(aligner.correction.point(at) - at) < 0.03
 
 
 def test_believes_the_drone_where_the_surroundings_say_nothing() -> None:

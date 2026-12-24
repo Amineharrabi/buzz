@@ -35,8 +35,19 @@ std::string_view to_string(GoalResult result) {
   return "unknown";
 }
 
+std::string_view to_string(HomeCause cause) {
+  switch (cause) {
+    case HomeCause::kNone: return "none";
+    case HomeCause::kAsked: return "asked";
+    case HomeCause::kLinkLost: return "link_lost";
+    case HomeCause::kVision: return "vision";
+    case HomeCause::kBattery: return "battery";
+  }
+  return "unknown";
+}
+
 Navigator::Navigator(NavConfig config, MapConfig map, PlannerConfig planner)
-    : config_(config), map_(map), planner_(planner), follower_(config.follow) {}
+    : config_(config), map_(map), planner_(planner), follower_(config.follow), energy_(config.energy) {}
 
 void Navigator::enter(NavPhase phase) {
   phase_ = phase;
@@ -59,6 +70,7 @@ void Navigator::land_because(std::string_view reason) {
   aborted_ = true;
   reason_ = reason;
   if (goal_result_ == GoalResult::kActive) goal_result_ = GoalResult::kInterrupted;
+  landing_blind_ = false;
   enter(NavPhase::kLanding);
 }
 
@@ -68,13 +80,20 @@ bool Navigator::launch() {
   return true;
 }
 
-bool Navigator::go_to(const Vec3& goal) {
-  if (homing_ || !is_finite(goal) || (phase_ != NavPhase::kIdle && phase_ != NavPhase::kGoing)) return false;
-  goal_ = home_ + rotate(from_yaw(home_yaw_), goal);
+bool Navigator::go_to(const Vec3& goal) { return set_goal(home_ + rotate(from_yaw(home_yaw_), goal), {}); }
+
+bool Navigator::fly_to(const Vec3& place, std::optional<double> yaw) {
+  return set_goal(fix().to_map(place), yaw ? std::optional(wrap_angle(*yaw + fix().yaw)) : std::nullopt);
+}
+
+bool Navigator::set_goal(const Vec3& place, std::optional<double> yaw) {
+  if (homing_ || !is_finite(place) || (phase_ != NavPhase::kIdle && phase_ != NavPhase::kGoing)) return false;
+  goal_ = place;
+  goal_yaw_ = yaw && std::isfinite(*yaw) ? yaw : std::nullopt;
   goal_result_ = GoalResult::kActive;
   losses_ = 0;
   resume_goal();
-  bumps_ = 0;
+  bumps_ = dead_ends_ = 0;
   return true;
 }
 
@@ -89,21 +108,57 @@ void Navigator::resume_goal() {
 
 bool Navigator::go_home() {
   if (!in_flight()) return false;
-  homing_ = true;
-  if (goal_result_ == GoalResult::kActive) goal_result_ = GoalResult::kInterrupted;
-  if (phase_ == NavPhase::kHolding || phase_ == NavPhase::kBackingOut) return true;  // it goes home after that
-  go_home_now();
+  head_home(HomeCause::kAsked, "");
   return true;
+}
+
+void Navigator::head_home(HomeCause cause, std::string_view why) {
+  if (cause > home_cause_) {
+    home_cause_ = cause;
+    reason_ = why;
+  }
+  if (homing_) return;
+  homing_ = true;
+  map_.allow_squeezing(true);
+  if (goal_result_ == GoalResult::kActive) goal_result_ = GoalResult::kInterrupted;
+  if (phase_ != NavPhase::kHolding && phase_ != NavPhase::kBackingOut) go_home_now();  // otherwise it goes home after that
+}
+
+bool Navigator::resume() {
+  if (phase_ != NavPhase::kReturning || home_cause_ > HomeCause::kLinkLost) return false;
+  homing_ = false;
+  home_cause_ = HomeCause::kNone;
+  reason_ = {};
+  map_.allow_squeezing(false);
+  follower_.hold(follower_.reference().position, follower_.reference().yaw);
+  enter(NavPhase::kIdle);
+  return true;
+}
+
+double Navigator::way_home_m() const {
+  if (phase_ == NavPhase::kReturning && (on_trail_ || way_found_)) return follower_.remaining_m();
+  const double way = web_.way_home_m();
+  return std::isfinite(way) ? way : trail_.length();
+}
+
+void Navigator::watch_battery() {
+  if (energy_.empty(now_)) land_because("battery empty");
+  else if (energy_.must_land(now_) && blocked_ways_ > 0) land_because("no way home before the battery ran low");
+  else if (home_cause_ != HomeCause::kBattery && energy_.must_go_home(now_, way_home_m())) head_home(HomeCause::kBattery, "just enough battery left to get home");
+}
+
+void Navigator::watch_link() {
+  if (heard_s_ >= 0.0 && !homing_ && now_ - heard_s_ > config_.link_patience_s) head_home(HomeCause::kLinkLost, "radio link lost");
 }
 
 void Navigator::go_home_now() {
   goal_ = home_ + Vec3{0.0, 0.0, config_.height_m};
-  on_trail_ = false;
   plan_anew();
   last_way_ = now_;
   arrived_since_ = stuck_since_ = near_.since = around_.since = -1.0;
   ignore_map_ = false;
   bumps_ = 0;
+  retrace();
   enter(NavPhase::kReturning);
 }
 
@@ -115,9 +170,18 @@ bool Navigator::land() {
 }
 
 void Navigator::see(const Vec3& origin, const std::vector<VoxelMap::Ray>& rays, bool dusty) {
-  map_.insert(origin, rays, dusty);
-  if (!in_flight()) return;
-  for (const Pane& pane : glass_.update(origin, rays)) {
+  if (!in_flight() && phase_ != NavPhase::kLanding) {
+    map_.insert(origin, rays, dusty);
+    return;
+  }
+  matcher_.match(map_, origin, rays, trust_);
+  // A landing needs no map. A copy of the room drawn in the wrong place would fit the next picture, and make the drone sure of it.
+  if (phase_ == NavPhase::kLanding && matcher_.astray()) return;
+  const Vec3 eye = fix().to_map(origin);
+  std::vector<VoxelMap::Ray> placed = rays;
+  for (auto& ray : placed) ray.end = fix().to_map(ray.end);
+  map_.insert(eye, placed, dusty);
+  for (const Pane& pane : glass_.update(eye, placed)) {
     map_.add_glass(pane.foot, pane.normal, config_.pane_radius_m, trail_.way_home());
     ++panes_;
     last_plan_ = -1e9;  // search again, but let a search that is under way finish first: long ones would never end
@@ -190,7 +254,7 @@ void Navigator::back_out() {
 // Without vision and flow, the autopilot only adds up accelerations. It still calls that a position for 5 s, but by
 // then it is metres off.
 void Navigator::watch_for_blindness(Trust trust) {
-  const bool guessing = trust == Trust::kLost && !state_.flow_works;
+  const bool guessing = !measures_movement(trust);
   if (!guessing) guessing_since_ = -1.0;
   else if (guessing_since_ < 0.0) guessing_since_ = now_;
   const bool guessed_too_long = guessing && now_ - guessing_since_ > config_.flow_gap_s;
@@ -208,7 +272,12 @@ void Navigator::react_to_trust(Trust trust) {
   watch_for_blindness(trust);
   if (blind_since_ >= 0.0) {
     if (phase_ != NavPhase::kHolding) hold_here();
-    if (now_ - blind_since_ > config_.blind_hold_s) land_because("no position left to hold on");
+    if (now_ - blind_since_ <= config_.blind_hold_s) return;
+    const double since = blind_since_;
+    land_because("no position left to hold on");
+    landing_blind_ = true;
+    lost_at_ = since;
+    found_since_ = -1.0;
     return;
   }
   // On the way home, or already backing out, the drone keeps going on flow and range.
@@ -220,8 +289,7 @@ void Navigator::step_hold(Trust trust) {
   if (blind_since_ >= 0.0) return;
   if (trust == Trust::kLost && (homing_ || backed_out_)) {
     // Stopped again although vision never came back. Waiting has not helped, so go home on flow.
-    if (!homing_) reason_ = "vision did not come back, going home without it";
-    homing_ = true;
+    head_home(HomeCause::kVision, "vision did not come back, going home without it");
     go_home_now();
   } else if (trust == Trust::kLost) {
     if (in_phase() > config_.lost_hold_s) back_out();
@@ -259,7 +327,10 @@ void Navigator::step_ground(Trust trust) {
     home_yaw_ = state_.yaw;
     follower_.hold(home_, home_yaw_);
     map_.restart_at(home_);
+    matcher_.restart();
     trail_.add(home_);
+    web_.add(home_, map_);
+    energy_.take_off(now_);
     enter(NavPhase::kArming);
   } else if (state_.armed && state_.offboard) {
     enter(NavPhase::kClimbing);
@@ -297,7 +368,7 @@ void Navigator::plan_anew() {
 void Navigator::start_planning() {
   last_plan_ = now_;
   planning_ = true;
-  planner_.set_unknown_cost(homing_ ? config_.unknown_cost_home : config_.unknown_cost);
+  planner_.set_unknown_cost(homing_ && blocked_ways_ == 0 ? config_.unknown_cost_home : config_.unknown_cost);
   planner_.begin(map_, follower_.reference().position, goal_);
 }
 
@@ -331,16 +402,128 @@ void Navigator::continue_planning() {
   follower_.start(std::move(path), follower_.reference().yaw);
 }
 
-void Navigator::use_trail_home() {
+// Home through places it has flown through. That needs no long search, and the battery rule counts on just this way.
+void Navigator::retrace() {
+  auto way = web_.way_home();
+  if (way.empty()) {
+    web_.reopen();
+    way = web_.way_home();
+  }
   on_trail_ = true;
   planning_ = false;
-  trail_.rewind_to(state_.position);
-  auto path = trail_.way_home();
-  path.insert(path.begin(), follower_.reference().position);
-  // The trail starts on the floor. Stop above it.
-  while (path.size() > 1 && norm(path.back() - home_) < config_.height_m * 0.9) path.pop_back();
-  path.push_back(home_ + Vec3{0.0, 0.0, config_.height_m});
-  follower_.start(std::move(path), follower_.reference().yaw);
+  way_blocked_since_ = -1.0;
+  way.front() = follower_.reference().position;
+  // The first place is on the floor. Stop above it.
+  while (way.size() > 1 && norm(way.back() - home_) < config_.height_m * 0.9) way.pop_back();
+  way.push_back(home_ + Vec3{0.0, 0.0, config_.height_m});
+  follower_.start(planner_.straighten(map_, way), follower_.reference().yaw);
+}
+
+// The first place on the way ahead that the map calls blocked.
+std::optional<Vec3> Navigator::next_obstacle(double within_m) const {
+  const auto way = follower_.remaining_path();
+  double along = 0.0;
+  for (std::size_t i = 1; i < way.size() && along < within_m; ++i) {
+    const Vec3 leg = way[i] - way[i - 1];
+    const int steps = std::max(1, static_cast<int>(std::ceil(norm(leg) / map_.voxel())));
+    for (int k = 1; k <= steps; ++k) {
+      const double t = static_cast<double>(k) / steps;
+      const Vec3 p = way[i - 1] + Vec3{t * leg.x, t * leg.y, t * leg.z};
+      if (along + t * norm(leg) > within_m) break;
+      if (map_.blocked(map_.cell(p))) return p;
+    }
+    along += norm(leg);
+  }
+  return std::nullopt;
+}
+
+// While retracing: the position has drifted since the drone came this way, and rubble may have come down.
+void Navigator::keep_way_clear() {
+  if (ignore_map_) return;
+  const auto obstacle = next_obstacle(1.0);
+  if (!obstacle) {
+    way_blocked_since_ = -1.0;
+    return;
+  }
+  if (way_blocked_since_ < 0.0) way_blocked_since_ = now_;
+  if (now_ - last_mend_ >= 0.5) {
+    last_mend_ = now_;
+    if (mend_way()) {
+      way_blocked_since_ = -1.0;
+      return;
+    }
+  }
+  if (now_ - way_blocked_since_ > config_.mend_s) leave_way(*obstacle);
+}
+
+// Around whatever is in the way, and back to the old way behind it.
+bool Navigator::mend_way() {
+  const auto way = follower_.remaining_path();
+  constexpr double kFurthest = 5.0, kApart = 0.4;
+  double along = 0.0, tried = 0.0;
+  bool met = false;
+  int tries = 0;
+  for (std::size_t i = 1; i < way.size() && along < kFurthest && tries < 5; ++i) {
+    const Vec3 leg = way[i] - way[i - 1];
+    const double length = norm(leg);
+    for (double d = 0.1; d <= length && along + d < kFurthest && tries < 5; d += 0.1) {
+      const Vec3 p = way[i - 1] + Vec3{d / length * leg.x, d / length * leg.y, d / length * leg.z};
+      const bool blocked = map_.blocked(map_.cell(p));
+      met = met || blocked;
+      if (!met || blocked || along + d - tried < kApart) continue;
+      tried = along + d;
+      ++tries;
+      planner_.set_unknown_cost(config_.unknown_cost_home);
+      planner_.begin(map_, follower_.reference().position, p);
+      std::vector<Vec3> around;
+      if (planner_.advance(map_, config_.mend_cells, around) != PlanResult::kFound) continue;
+      around.insert(around.end(), way.begin() + static_cast<std::ptrdiff_t>(i), way.end());
+      around.insert(around.begin(), follower_.reference().position);
+      follower_.start(std::move(around), follower_.reference().yaw);
+      return true;
+    }
+    along += length;
+  }
+  return false;
+}
+
+// Not this way. First choice is another way it has flown, second choice whatever the map shows.
+void Navigator::leave_way(const Vec3& obstacle) {
+  constexpr double kRadiusM = 0.5;
+  ++blocked_ways_;
+  ignore_map_ = false;
+  way_blocked_since_ = near_.since = around_.since = -1.0;
+  follower_.hold(follower_.reference().position, follower_.reference().yaw);
+  if (web_.close(obstacle, kRadiusM)) {
+    retrace();
+    return;
+  }
+  on_trail_ = false;
+  last_way_ = now_;
+  plan_anew();
+}
+
+// Something the camera does not show is in the way, in this direction of length 1.
+void Navigator::block_ahead(const Vec3& way, double distance_m, double radius_m) {
+  const auto flown = on_trail_ ? std::vector<Vec3>{} : trail_.way_home();  // on the trail, it is the trail that is blocked
+  map_.add_glass(state_.position + Vec3{way.x * distance_m, way.y * distance_m, way.z * distance_m}, way, radius_m, flown);
+}
+
+// It has a path and does not get along on it, mostly in front of the edge of a pane it has not recognised as a whole.
+bool Navigator::try_another_way() {
+  constexpr double kAheadM = 0.5;
+  const auto way = follower_.remaining_path();
+  if (dead_ends_ >= config_.max_dead_ends || !way_found_ || way.size() < 2) return false;
+  Vec3 ahead{};
+  for (std::size_t i = 1; i < way.size() && norm(ahead) < kAheadM; ++i) ahead = way[i] - state_.position;
+  const double length = norm(ahead);
+  if (length < 0.1) return false;
+  ++dead_ends_;
+  block_ahead({ahead.x / length, ahead.y / length, ahead.z / length}, kAheadM, config_.pane_radius_m);
+  follower_.hold(state_.position, state_.yaw);
+  plan_anew();
+  last_way_ = now_;
+  return true;
 }
 
 bool Navigator::noticed_invisible_obstacle() {
@@ -357,8 +540,7 @@ bool Navigator::noticed_invisible_obstacle() {
   ++all_bumps_;
   // Far enough ahead that the drone itself is not inside the blocked zone.
   const double f = 1.0 / norm(push);
-  const Vec3 way{push.x * f, push.y * f, push.z * f};
-  map_.add_glass(state_.position + Vec3{way.x * 0.35, way.y * 0.35, way.z * 0.35}, way, 0.35, trail_.way_home());
+  block_ahead({push.x * f, push.y * f, push.z * f}, 0.35, 0.35);
   follower_.hold(state_.position, state_.yaw);
   last_plan_ = -1e9;
   return true;
@@ -380,22 +562,64 @@ bool Navigator::no_progress() {
 // Whatever keeps the drone in place, it must not wait there until the battery is empty.
 void Navigator::give_up_on_path() {
   near_.since = around_.since = -1.0;
+  if (!homing_ && try_another_way()) return;
   if (!homing_) {
     goal_result_ = GoalResult::kUnreachable;
     follower_.hold(state_.position, state_.yaw);
     enter(NavPhase::kIdle);
   } else if (!on_trail_) {
-    use_trail_home();
+    web_.reopen();
+    retrace();
+  } else if (trail_is_blocked()) {
+    leave_way(next_obstacle(1.5).value_or(state_.position));
   } else {
-    ignore_map_ = true;  // it came this way, so the trail is free even if the map says otherwise
+    ignore_map_ = true;  // it came this way, so it is free even if the map says otherwise
   }
 }
 
+// Something that was not there on the way in: a door fell shut, or rubble came down. Dust also leaves voxels behind, but few.
+bool Navigator::trail_is_blocked() const {
+  constexpr double kAheadM = 1.0;
+  constexpr int kReach = 2;
+  const auto way = follower_.remaining_path();
+  std::vector<Cell> solid;
+  double along = 0.0;
+  for (std::size_t i = 1; i < way.size() && along < kAheadM; ++i) {
+    const Vec3 leg = way[i] - way[i - 1];
+    const double length = norm(leg);
+    for (double d = 0.1; d <= length && along + d < kAheadM; d += 0.1) {
+      const Cell c = map_.cell(way[i - 1] + Vec3{d / length * leg.x, d / length * leg.y, d / length * leg.z});
+      for (int x = -kReach; x <= kReach; ++x) {
+        for (int y = -kReach; y <= kReach; ++y) {
+          for (int z = -kReach; z <= kReach; ++z) {
+            const Cell near{c.x + x, c.y + y, c.z + z};
+            if (map_.inside(near) && map_.occupied(near) && std::find(solid.begin(), solid.end(), near) == solid.end()) solid.push_back(near);
+          }
+        }
+      }
+    }
+    along += length;
+  }
+  return static_cast<int>(solid.size()) >= config_.solid_voxels;
+}
+
+// Turn to where the goal asked to look. Returns true once that is done, or if it did not ask.
+bool Navigator::face_goal(double dt) {
+  if (!goal_yaw_ || homing_ || std::abs(wrap_angle(*goal_yaw_ - state_.yaw)) < config_.facing_rad) return true;
+  const double most = config_.follow.turn_rate * dt;
+  const double yaw = follower_.reference().yaw;
+  follower_.hold(follower_.reference().position, wrap_angle(yaw + std::clamp(wrap_angle(*goal_yaw_ - yaw), -most, most)));
+  return false;
+}
+
 void Navigator::step_travel(double dt, Trust trust) {
-  if (noticed_invisible_obstacle() && bumps_ >= config_.max_bumps && !homing_) {
-    goal_result_ = GoalResult::kUnreachable;
-    enter(NavPhase::kIdle);
-    return;
+  if (noticed_invisible_obstacle()) {
+    if (!homing_ && bumps_ >= config_.max_bumps) {
+      goal_result_ = GoalResult::kUnreachable;
+      enter(NavPhase::kIdle);
+      return;
+    }
+    if (on_trail_ && !mend_way()) leave_way(next_obstacle(1.5).value_or(state_.position));
   }
   if (no_progress()) {
     give_up_on_path();
@@ -405,10 +629,12 @@ void Navigator::step_travel(double dt, Trust trust) {
   const bool due = !on_trail_ && !follower_.arrived() && now_ - last_plan_ >= (blocked ? 0.3 : config_.replan_s);
   if (!planning_ && !on_trail_ && (due || last_plan_ < 0.0)) start_planning();
   if (planning_) continue_planning();
-  // A drone on its way home never gives up: without a planned path it follows its own trail.
+  if (on_trail_) keep_way_clear();
+  // A drone on its way home never gives up: without a planned path it tries the way it came again.
   if (!on_trail_ && !planning_ && now_ - last_way_ > config_.give_up_s) {
     if (homing_) {
-      use_trail_home();
+      web_.reopen();
+      retrace();
     } else {
       goal_result_ = GoalResult::kUnreachable;
       follower_.hold(follower_.reference().position, follower_.reference().yaw);
@@ -421,7 +647,7 @@ void Navigator::step_travel(double dt, Trust trust) {
   // The goal may have been moved to the nearest free spot, so arriving means the end of the path.
   const bool there = follower_.arrived() && way_found_ && !planning_ && norm(state_.position - follower_.reference().position) < config_.arrive_m;
   const bool trail_done = on_trail_ && follower_.arrived();
-  if (!there && !trail_done) {
+  if ((!there && !trail_done) || !face_goal(dt)) {
     arrived_since_ = -1.0;
     return;
   }
@@ -451,19 +677,64 @@ void Navigator::step_back_out(double dt, Trust trust) {
     return;
   }
   enter(NavPhase::kIdle);
-  if (!recovered && !homing_) reason_ = "vision did not come back, going home without it";
-  if (!recovered || homing_) go_home();
+  if (homing_) go_home_now();
+  else if (!recovered) head_home(HomeCause::kVision, "vision did not come back, going home without it");
+}
+
+bool Navigator::room_below(double height_m) const {
+  for (double d = 0.1; d <= height_m; d += map_.voxel()) {
+    const Cell c = map_.cell(state_.position - Vec3{0.0, 0.0, d});
+    if (!map_.inside(c) || map_.occupied(c)) return false;
+  }
+  return true;
+}
+
+// Vision often comes back a moment after the drone has given up, and the flow sensor does as soon as the floor is near enough.
+bool Navigator::found_again(Trust trust) {
+  constexpr double kHighEnoughM = 0.4;
+  if (!landing_blind_ || rescues_ >= config_.max_rescues) return false;
+  if (!usable() || !measures_movement(trust) || state_.landed) {
+    found_since_ = -1.0;
+    return false;
+  }
+  if (found_since_ < 0.0) found_since_ = now_;
+  if (found_since_ - lost_at_ > config_.rescue_within_s) return false;
+  return now_ - found_since_ > config_.found_again_s && matcher_.matched() && room_below(kHighEnoughM);
+}
+
+void Navigator::step_landing(Trust trust) {
+  if (state_.landed && !state_.armed) {
+    enter(aborted_ ? NavPhase::kAborted : NavPhase::kDone);
+  } else if (in_phase() > config_.landing_timeout_s) {
+    aborted_ = true;
+    if (reason_.empty()) reason_ = "landing timed out";
+    enter(NavPhase::kAborted);
+  } else if (found_again(trust)) {
+    ++rescues_;
+    aborted_ = landing_blind_ = false;
+    blind_since_ = guessing_since_ = -1.0;
+    reason_ = {};
+    follower_.hold(state_.position, state_.yaw);
+    if (homing_) go_home_now();
+    else head_home(HomeCause::kVision, "nearly had to land without a position");
+  }
 }
 
 NavCommand Navigator::update(const VehicleState& state, Trust trust) {
   const double dt = std::clamp(state.time_s - now_, 0.0, 0.1);
   now_ = state.time_s;
-  state_ = state;
+  state_ = on_map(state);
+  trust_ = trust;
   update_lamp(trust);
+  if (!measures_movement(trust)) matcher_.moved_blindly(dt);
   react_to_trust(trust);
-  if (in_flight() && phase_ != NavPhase::kHolding && phase_ != NavPhase::kBackingOut) {
+  const bool sinking = phase_ == NavPhase::kLanding && landing_blind_;
+  if (sinking || (in_flight() && phase_ != NavPhase::kHolding && phase_ != NavPhase::kBackingOut)) {
     trail_.add(state_.position, trust != Trust::kLost);
+    web_.add(state_.position, map_);
   }
+  if (in_flight()) watch_link();
+  if (in_flight()) watch_battery();
   switch (phase_) {
     case NavPhase::kWaitEstimate:
     case NavPhase::kArming: step_ground(trust); break;
@@ -472,15 +743,7 @@ NavCommand Navigator::update(const VehicleState& state, Trust trust) {
     case NavPhase::kReturning: step_travel(dt, trust); break;
     case NavPhase::kHolding: step_hold(trust); break;
     case NavPhase::kBackingOut: step_back_out(dt, trust); break;
-    case NavPhase::kLanding:
-      if (state_.landed && !state_.armed) {
-        enter(aborted_ ? NavPhase::kAborted : NavPhase::kDone);
-      } else if (in_phase() > config_.landing_timeout_s) {
-        aborted_ = true;
-        if (reason_.empty()) reason_ = "landing timed out";
-        enter(NavPhase::kAborted);
-      }
-      break;
+    case NavPhase::kLanding: step_landing(trust); break;
     case NavPhase::kIdle:
     case NavPhase::kDone:
     case NavPhase::kAborted: break;
@@ -488,14 +751,24 @@ NavCommand Navigator::update(const VehicleState& state, Trust trust) {
   return command();
 }
 
+VehicleState Navigator::on_map(const VehicleState& raw) const {
+  VehicleState out = raw;
+  out.position = fix().to_map(raw.position);
+  out.velocity = fix().turned(raw.velocity);
+  out.yaw = wrap_angle(raw.yaw + fix().yaw);
+  return out;
+}
+
 NavCommand Navigator::command() const {
   NavCommand out;
   out.phase = phase_;
   out.reason = reason_;
   out.lamp = lamp_;
-  out.reference = follower_.reference();
-  out.stream_setpoint = in_flight() || phase_ == NavPhase::kArming;
-  out.velocity_only = in_flight() && !usable();
+  const Reference& want = follower_.reference();
+  out.reference = {fix().from_map(want.position), fix().turned_back(want.velocity), wrap_angle(want.yaw - fix().yaw)};
+  // Also while landing blind: the autopilot only takes the drone back if setpoints already arrive.
+  out.stream_setpoint = in_flight() || phase_ == NavPhase::kArming || (phase_ == NavPhase::kLanding && landing_blind_);
+  out.velocity_only = phase_ != NavPhase::kArming && !usable();
   // PX4 needs a steady setpoint stream before it accepts offboard mode.
   const bool warm = phase_ == NavPhase::kArming && in_phase() > 1.0;
   out.request_offboard = (warm || in_flight()) && !state_.offboard;

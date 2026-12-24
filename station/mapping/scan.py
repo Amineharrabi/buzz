@@ -33,6 +33,8 @@ class Scan:
     position: tuple[float, float, float]
     attitude: tuple[float, float, float, float]  # w, x, y, z
     depth: np.ndarray                            # uint8, height x width
+    drift_m: float = 0.0                         # how far the position may have drifted since the previous scan
+    own_map: tuple[float, float, float] | None = None  # the same position on the drone's own map
 
 
 def rotate(q: tuple[float, float, float, float], v: np.ndarray) -> np.ndarray:

@@ -76,6 +76,7 @@ double PathFollower::allowed_speed(const Vec3& drone, double speed_limit, const 
       if (escaping && map->blocked(c) && !map->occupied(c)) continue;
       escaping = false;
       if (map->blocked(c)) return std::min(speed, stop_within(d - 2 * kStep, 0.0) * (d > 2 * kStep ? 1.0 : 0.0));
+      if (map->narrow(c)) speed = std::min(speed, stop_within(d - 2 * kStep, config_.narrow_speed));
       if (!map->known(c)) return std::min(speed, stop_within(d - 2 * kStep, config_.creep_speed));
     }
   }

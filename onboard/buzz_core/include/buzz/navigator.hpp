@@ -3,9 +3,13 @@
 // Pure logic: time, state and depth pictures go in, commands come out.
 #pragma once
 
+#include <optional>
 #include <string_view>
 #include <vector>
 
+#include "buzz/energy.hpp"
+#include "buzz/flown_web.hpp"
+#include "buzz/map_matcher.hpp"
 #include "buzz/path_follower.hpp"
 #include "buzz/glass_finder.hpp"
 #include "buzz/planner.hpp"
@@ -37,6 +41,17 @@ enum class GoalResult { kNone, kActive, kReached, kUnreachable, kInterrupted };
 
 std::string_view to_string(GoalResult result);
 
+// Why the drone is on its way home. The later ones outrank the earlier ones.
+enum class HomeCause {
+  kNone,
+  kAsked,     // the operator or the station wants it back
+  kLinkLost,  // nobody was heard for a while
+  kVision,    // lost, and did not come back
+  kBattery,   // just enough left to get home
+};
+
+std::string_view to_string(HomeCause cause);
+
 struct NavConfig {
   double height_m{1.0};
   double climb_speed{0.4};
@@ -52,7 +67,7 @@ struct NavConfig {
   double arrive_hold_s{0.5};
   double replan_s{2.0};              // look for a better path at least this often
   double unknown_cost{2.5};          // on the way to a goal, a metre of unseen space counts as this many
-  double unknown_cost_home{10.0};    // and on the way home, where the drone should not explore
+  double unknown_cost_home{10.0};    // and on the way home, where it should not explore, unless the way it came is blocked
   double worth_changing{0.8};        // a new path must cost less than this share of the old one, or the drone dithers
   int search_per_step{2000};         // cells the planner looks at per step, a few milliseconds of work
   double lost_hold_s{4.0};           // turn to where there is something to see and wait this long for lost vision to come back, then back out
@@ -60,14 +75,24 @@ struct NavConfig {
   double back_out_stuck_s{4.0};      // and so long without getting anywhere on the way back
   double flow_gap_s{0.5};            // the flow sensor often misses a moment. Only a longer gap counts as blind
   double blind_hold_s{1.0};          // if nothing measures movement any more, land after this long. The lamp may still help
+  double found_again_s{1.0};         // landing blind, the drone carries on once movement has been measured again for so long
+  double rescue_within_s{4.0};       // after a longer blind moment the position is too far off to go on with
+  int max_rescues{3};                // but only this often, or it goes up and down in a stairwell for ever
   double back_out_margin_m{0.6};     // go this far back into the area where vision was good
   double give_up_s{6.0};             // no path to the goal for this long means unreachable
   double pane_radius_m{0.9};         // how far a recognised pane is assumed to reach, if no frame is seen before
   double no_progress_s{8.0};         // moving less than 0.3 m in this time means the plan does not work
   double dithering_s{25.0};          // and so does moving less than 1 m in this time
   double stuck_s{1.2};               // pushing without moving for this long means something invisible is in the way
+  int max_dead_ends{2};              // this often it tries another way to a goal when it got nowhere on the one before
   int max_losses{3};                 // on one trip, or one climb, the drone carries on after this many short losses of vision
   int max_bumps{4};                  // this many invisible obstacles on one trip means unreachable
+  double link_patience_s{8.0};       // after this long without a word from the station the drone comes home
+  double facing_rad{0.15};           // a goal may ask for a heading. This close to it is enough
+  int solid_voxels{12};              // this many occupied voxels right on the trail are no false echo: the way is blocked
+  int mend_cells{4000};              // the planner may look at this many cells to get around something on the trail
+  double mend_s{2.0};                // try that for so long, then take another way
+  EnergyConfig energy{};
   FollowConfig follow{};
 };
 
@@ -90,20 +115,31 @@ class Navigator {
   // Requests. Each returns false if the drone refuses.
   bool launch();
   bool go_to(const Vec3& goal);  // from the takeoff point: x along the nose at takeoff, y left, z up
+  bool fly_to(const Vec3& place, std::optional<double> yaw = {});  // the same in the frame of the position estimate, and where to look then
   bool go_home();                // fly home and land
+  bool resume();                 // cancel the way home, unless the drone has a reason of its own for it
   bool land();
 
-  // New depth picture, already turned into rays in the same frame as the position.
+  // New depth picture, already turned into rays in the same frame as the position. Also corrects the position by it.
   void see(const Vec3& origin, const std::vector<VoxelMap::Ray>& rays, bool dusty = false);
+  void see_battery(double time_s, double power_w, double charge) { energy_.measure(time_s, power_w, charge); }
+  // Call whenever anything arrives from the station. Once it has been heard, silence means the link is lost.
+  void hear_station(double time_s) { heard_s_ = time_s; }
   // Average brightness of the camera picture, 0 to 255.
   void see_brightness(double brightness) { brightness_ = brightness; }
+  // The position has slid away by about this much, and vision was cut off for that.
+  void see_slide(double metres) { matcher_.slid(metres); }
 
   // Call at a steady rate. trust says how far the position can be believed.
   NavCommand update(const VehicleState& state, Trust trust);
 
+  // Everything that goes in or out is in the frame of the position estimate, which drifts. Inside, the drone thinks in the
+  // frame of its map, and this leads from one to the other.
+  const FrameFix& fix() const { return matcher_.fix(); }
+
   NavPhase phase() const { return phase_; }
   GoalResult goal_result() const { return goal_result_; }
-  const std::vector<Vec3>& path() const { return follower_.path(); }
+  const std::vector<Vec3>& path() const { return follower_.path(); }  // on the map
   int searches() const { return searches_; }  // for a path, finished so far
   PlanResult last_search() const { return last_search_; }
   int cells_searched() const { return planner_.cells_searched(); }
@@ -113,6 +149,10 @@ class Navigator {
   const VoxelMap& map() const { return map_; }
   const Trail& trail() const { return trail_; }
   Vec3 home() const { return home_; }
+  HomeCause home_cause() const { return home_cause_; }
+  double way_home_m() const;     // along the planned way or, if there is none yet, through places it has flown through
+  double charge() const { return energy_.charge(now_); }
+  double seconds_left() const { return energy_.seconds_left(now_, way_home_m()); }  // until the drone has to go home
   double planning_ms() const { return planning_ms_; }  // time the last step spent searching
 
  private:
@@ -121,6 +161,7 @@ class Navigator {
   double in_phase() const { return now_ - phase_start_; }
   bool in_flight() const;
   bool usable() const { return state_.estimate_valid && is_finite(state_.position); }
+  bool measures_movement(Trust trust) const { return trust != Trust::kLost || state_.flow_works; }
   void hold_here();
   double yaw_with_most_to_see() const;
   void back_out();
@@ -132,9 +173,17 @@ class Navigator {
   void step_travel(double dt, Trust trust);
   void step_hold(Trust trust);
   void step_back_out(double dt, Trust trust);
+  void step_landing(Trust trust);
+  bool found_again(Trust trust);
+  bool room_below(double height_m) const;
   void resume_climb();
   void resume_goal();
   void go_home_now();
+  void head_home(HomeCause cause, std::string_view why);
+  void watch_battery();
+  void watch_link();
+  bool face_goal(double dt);
+  bool trail_is_blocked() const;
   struct Anchor {
     Vec3 from{};
     double since{-1.0};
@@ -148,15 +197,26 @@ class Navigator {
   void continue_planning();
   bool rather_keeps_old_path(const std::vector<Vec3>& path) const;
   bool noticed_invisible_obstacle();
-  void use_trail_home();
+  void block_ahead(const Vec3& way, double distance_m, double radius_m);
+  bool try_another_way();
+  void retrace();
+  std::optional<Vec3> next_obstacle(double within_m) const;
+  void keep_way_clear();
+  bool mend_way();
+  void leave_way(const Vec3& obstacle);
   NavCommand command() const;
+  VehicleState on_map(const VehicleState& raw) const;
+  bool set_goal(const Vec3& place, std::optional<double> yaw);
 
   NavConfig config_;
   VoxelMap map_;
   GlassFinder glass_;
+  MapMatcher matcher_;
+  Trust trust_{Trust::kLost};
   int panes_{0};
   Planner planner_;
   Trail trail_;
+  FlownWeb web_;
   PathFollower follower_;
   VehicleState state_{};
   NavPhase phase_{NavPhase::kWaitEstimate};
@@ -165,8 +225,15 @@ class Navigator {
   double home_yaw_{0.0};
   Vec3 goal_{};
   bool launch_requested_{false};
+  std::optional<double> goal_yaw_{};
   bool homing_{false};        // whatever happens in between, the drone is on its way home
-  bool on_trail_{false};      // following breadcrumbs instead of a planned path
+  HomeCause home_cause_{HomeCause::kNone};
+  EnergyModel energy_;
+  double heard_s_{-1.0};      // when the station was last heard, negative if never
+  int blocked_ways_{0};       // times the way it came turned out to be blocked
+  bool on_trail_{false};      // following places it has flown through, instead of a planned path
+  double way_blocked_since_{-1.0};
+  double last_mend_{-1e9};
   bool aborted_{false};
   std::string_view reason_{};
   double now_{0.0};
@@ -177,6 +244,10 @@ class Navigator {
   double resting_yaw_{0.0};
   double trusted_since_{-1.0};
   double blind_since_{-1.0};
+  bool landing_blind_{false};  // because it did not know where it was
+  double found_since_{-1.0};
+  double lost_at_{0.0};        // when it stopped knowing where it was
+  int rescues_{0};
   double waiting_since_{-1.0};
   double last_plan_{-1e9};    // when the last search began
   bool planning_{false};      // a search is under way
@@ -187,6 +258,7 @@ class Navigator {
   Anchor near_{}, around_{};
   bool ignore_map_{false};
   int bumps_{0};
+  int dead_ends_{0};          // on the way to this goal
   int all_bumps_{0};
   int searches_{0};
   PlanResult last_search_{PlanResult::kFound};

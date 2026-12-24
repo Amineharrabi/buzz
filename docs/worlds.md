@@ -44,5 +44,6 @@ Gazebo's depth camera gets glass, mirrors and dust wrong, so `sim/sensors/` corr
 - Mirrors look plain grey to the stereo cameras, because Gazebo does not render reflections. Real mirrors are harder.
 - Glass is not drawn at all, but it is solid: the drone collides with it.
 - Lamps shine through walls, because shadows are off. Buildings marked dark have no lamps, so they are truly dark.
-- Nothing moves: no swinging doors, falling debris or people.
+- Nothing moves, except for the one pile of rubble that comes down behind the drone in the tests with a blocked way (D53).
+  No swinging doors and no people.
 - Rooms are rectangles on a 0.5 m grid. There are no corridors as such, no furniture and no sloping floors.

@@ -9,7 +9,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from eval.flight_report import closest_approach, detection_delay, judge, landed_home, measure_drift
+from eval.flight_report import close_to_goal, closest_approach, detection_delay, judge, landed_home, measure_drift, way_flown
 from eval.goals import pick_goal, to_drone_frame
 from sim.sensors.small import FlowModel, RangeModel, measure_flow, measure_range
 from sim.worldgen.generate import make_world
@@ -98,6 +98,18 @@ def test_landing_away_from_home_is_right_only_with_nothing_left_to_navigate_by(t
 @pytest.mark.parametrize(("travelled", "off", "home"), [(10.0, 0.45, True), (10.0, 0.55, False), (45.0, 0.85, True), (45.0, 0.95, False)])
 def test_landing_may_be_off_by_two_percent_on_long_flights(travelled: float, off: float, home: bool) -> None:
     assert landed_home(off, travelled) is home
+
+
+@pytest.mark.parametrize(("off", "way", "close"), [(0.29, 5.0, True), (0.31, 5.0, False), (0.31, 14.0, False), (0.39, 20.0, True), (0.41, 20.0, False)])
+def test_a_goal_far_away_may_be_missed_by_the_drift_target(off: float, way: float, close: bool) -> None:
+    assert close_to_goal(off, way) is close
+
+
+def test_only_the_way_until_the_goal_counts() -> None:
+    t = np.linspace(0.0, 40.0, 401)
+    p = np.stack([np.minimum(t, 20.0), np.zeros(401), np.ones(401)], -1)  # 1 m/s for 20 s, then hovering
+    assert way_flown(t, p, 0.0, 10.0) == pytest.approx(9.5, abs=0.01)  # whole steps only
+    assert way_flown(t, p, 5.0, 40.0) == pytest.approx(15.0, abs=0.01)
 
 
 def test_drift_is_the_part_the_estimate_gets_wrong(tmp_path: Path) -> None:

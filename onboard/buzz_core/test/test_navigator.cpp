@@ -22,12 +22,16 @@ struct Simulation {
   bool glass_seen_head_on{false};           // except, if this is set, from straight ahead
   int touches_of_glass{0};
   bool pinned{false};  // always moving a little but never getting anywhere
+  bool door_holds{false};  // the same, but only for going through the first door
   VehicleState state;
   Trust trust{Trust::kGood};
   NavCommand command;
   double closest{INFINITY};
   double next_look{0.0};
   double look_every{0.4};  // slower than the real camera, to keep the tests quick
+  double charge{1.0};      // of the battery
+  double watts{25.0};      // while flying
+  bool station{false};     // it is there and talks to the drone
   std::vector<NavPhase> phases;
 
   explicit Simulation(const std::string& mission) : script(mission) {
@@ -52,6 +56,9 @@ struct Simulation {
       }
       nav.see(state.position, rays);
     }
+    if (state.armed) charge -= watts * kDt / 12600.0;
+    nav.see_battery(state.time_s, state.armed ? watts : 5.0, charge);
+    if (station) nav.hear_station(state.time_s);
     command = nav.update(state, trust);
     script.update(state.time_s, nav);
     if (phases.empty() || phases.back() != command.phase) phases.push_back(command.phase);
@@ -76,6 +83,10 @@ struct Simulation {
       state.yaw = command.reference.yaw;
       if (pinned) {
         state.position = before;
+        state.velocity = {0.2, 0.0, 0.0};
+      }
+      if (door_holds && before.y > 0.8 && before.y < 1.98 && before.x > -0.6 && before.x < 0.0 && state.position.x > before.x) {
+        state.position.x = before.x;
         state.velocity = {0.2, 0.0, 0.0};
       }
     }
@@ -297,8 +308,16 @@ TEST(Navigator, DoesNotHoverForeverWhenThePlanDoesNotWork) {
   Simulation s("launch; go 4.5 -3 0.4");
   ASSERT_TRUE(s.until([&] { return s.nav.phase() == NavPhase::kGoing; }, 20));
   s.pinned = true;
-  EXPECT_TRUE(s.until([&] { return s.nav.goal_result() == GoalResult::kUnreachable; }, 15));
+  EXPECT_TRUE(s.until([&] { return s.nav.goal_result() == GoalResult::kUnreachable; }, 35));  // after trying three ways, 8 s each
   EXPECT_EQ(s.nav.phase(), NavPhase::kIdle);
+}
+
+TEST(Navigator, TriesAnotherWayWhenItGetsNowhere) {
+  Simulation s("launch; go 4.5 0 0.4; hold 1; home");
+  s.boxes[7] = {{-0.1, 1.95, 0}, {0.1, 2.0, 2.6}};  // a second opening on the left
+  s.door_holds = true;
+  s.until([&] { return s.nav.goal_result() == GoalResult::kUnreachable || s.nav.goal_result() == GoalResult::kReached; }, 90);
+  EXPECT_EQ(s.nav.goal_result(), GoalResult::kReached);
 }
 
 TEST(Navigator, StopsTryingAfterManyLosses) {
@@ -331,6 +350,54 @@ TEST(Navigator, LandsAtOnceWhenNothingMeasuresMovement) {
   s.state.flow_works = false;  // the autopilot still calls its position valid
   ASSERT_TRUE(s.until([&] { return s.nav.phase() == NavPhase::kLanding; }, 1.2));
   EXPECT_FALSE(s.command.reason.empty());
+}
+
+TEST(Navigator, CarriesOnHomeIfItFindsItselfAgainWhileLanding) {
+  Simulation s("launch; go 4.5 -3 1.6");
+  ASSERT_TRUE(s.until([&] { return s.from_home() > 3.5; }, 60));
+  s.trust = Trust::kLost;
+  s.state.flow_works = false;
+  ASSERT_TRUE(s.until([&] { return s.nav.phase() == NavPhase::kLanding; }, 2.0));
+  s.until([] { return false; }, 0.5);
+  s.state.flow_works = true;  // closer to the floor, but vision stays away
+  ASSERT_TRUE(s.until([&] { return s.finished(); }, 90));
+  EXPECT_EQ(s.nav.phase(), NavPhase::kDone);
+  EXPECT_EQ(s.nav.home_cause(), HomeCause::kVision);
+  EXPECT_LT(s.from_home(), 0.2);
+}
+
+// The autopilot says it knows its position again, but after so long it can be metres off.
+TEST(Navigator, LandsAfterALongBlindMomentEvenIfThePositionComesBack) {
+  Simulation s("launch; go 4.5 -3 2.2");
+  ASSERT_TRUE(s.until([&] { return s.from_home() > 3.5 && s.state.position.z > 2.0; }, 60));
+  s.trust = Trust::kLost;
+  s.state.flow_works = false;
+  s.until([] { return false; }, 4.5);
+  s.trust = Trust::kGood;
+  s.state.flow_works = true;
+  ASSERT_TRUE(s.until([&] { return s.finished(); }, 20));
+  EXPECT_EQ(s.nav.phase(), NavPhase::kAborted);
+}
+
+TEST(Navigator, LooksAroundSafelyAtTheEdgeOfItsMap) {
+  Simulation s("launch; go 13.5 0 1");  // the map ends at 14 m, and it looks 3 m around when vision is lost
+  s.boxes = {{{-20, -20, -0.2}, {30, 20, 0}}};
+  ASSERT_TRUE(s.until([&] { return s.from_home() > 12.5; }, 60));
+  s.trust = Trust::kLost;
+  EXPECT_FALSE(s.until([&] { return s.finished(); }, 3.0));
+  EXPECT_TRUE(s.was_in(NavPhase::kHolding));
+}
+
+TEST(Navigator, DoesNotTakeOffAgainAfterLandingBlind) {
+  Simulation s("launch; go 4.5 -3 0.4");
+  ASSERT_TRUE(s.until([&] { return s.from_home() > 3.5; }, 60));
+  s.trust = Trust::kLost;
+  s.state.flow_works = false;
+  ASSERT_TRUE(s.until([&] { return s.nav.phase() == NavPhase::kLanding && s.state.position.z < 0.35; }, 20.0));
+  s.trust = Trust::kGood;
+  s.state.flow_works = true;
+  ASSERT_TRUE(s.until([&] { return s.finished(); }, 20));
+  EXPECT_EQ(s.nav.phase(), NavPhase::kAborted);
 }
 
 TEST(Navigator, ComesHomeOnAFlowSensorWithGaps) {
@@ -390,6 +457,109 @@ TEST(Navigator, RefusesGoalsOnTheWayHome) {
   Simulation s("launch; go 4.5 0 0.4; home");
   ASSERT_TRUE(s.until([&] { return s.nav.phase() == NavPhase::kReturning; }, 60));
   EXPECT_FALSE(s.nav.go_to({1, 0, 1}));
+}
+
+TEST(Navigator, TurnsBackWhileThereIsStillEnoughBattery) {
+  Simulation s("launch; go 4.5 -3 0.4; hold 500; home");
+  s.charge = 0.7;
+  ASSERT_TRUE(s.until([&] { return s.nav.goal_result() == GoalResult::kReached; }, 60));
+  ASSERT_TRUE(s.until([&] { return s.nav.phase() == NavPhase::kReturning; }, 400));
+  EXPECT_EQ(s.nav.home_cause(), HomeCause::kBattery);
+  EXPECT_FALSE(s.nav.resume());
+  EXPECT_FALSE(s.nav.go_to({4.5, -3, 0.4}));
+  ASSERT_TRUE(s.until([&] { return s.finished(); }, 90));
+  EXPECT_EQ(s.nav.phase(), NavPhase::kDone);
+  EXPECT_LT(s.from_home(), 0.2);
+  EXPECT_GT(s.charge, 0.20);
+  EXPECT_LT(s.charge, 0.35);  // and it does not waste half of the battery either
+}
+
+TEST(Navigator, ComesHomeWhenACellFails) {
+  Simulation s("launch; go 4.5 -3 0.4; hold 500; home");
+  ASSERT_TRUE(s.until([&] { return s.state.position.x > 0.5; }, 60));
+  s.charge = 0.35;
+  ASSERT_TRUE(s.until([&] { return s.finished(); }, 60));
+  EXPECT_EQ(s.nav.home_cause(), HomeCause::kBattery);
+  EXPECT_LT(s.from_home(), 0.2);
+  EXPECT_GT(s.charge, 0.20);
+}
+
+TEST(Navigator, LandsBeforeTheBatteryDies) {
+  Simulation s("launch; go 4.5 -3 0.4; hold 500; home");
+  ASSERT_TRUE(s.until([&] { return s.nav.goal_result() == GoalResult::kReached; }, 60));
+  s.charge = 0.085;
+  ASSERT_TRUE(s.until([&] { return s.finished(); }, 30));
+  EXPECT_EQ(s.nav.phase(), NavPhase::kAborted);
+  EXPECT_GT(s.charge, 0.04);
+}
+
+TEST(Navigator, RecallCanBeCancelled) {
+  Simulation s("launch; go 4.5 -3 0.4; hold 500; home");
+  ASSERT_TRUE(s.until([&] { return s.state.position.x > 0.0; }, 60));
+  EXPECT_FALSE(s.nav.resume());
+  EXPECT_TRUE(s.nav.go_home());
+  EXPECT_FALSE(s.nav.go_to({4.5, -3, 0.4}));
+  s.until([] { return false; }, 1.0);
+  EXPECT_TRUE(s.nav.resume());
+  EXPECT_EQ(s.nav.home_cause(), HomeCause::kNone);
+  EXPECT_TRUE(s.nav.go_to({4.5, -3, 0.4}));
+  EXPECT_TRUE(s.until([&] { return s.nav.goal_result() == GoalResult::kReached; }, 60));
+}
+
+TEST(Navigator, ComesHomeAloneWhenTheLinkIsLost) {
+  Simulation s("launch; go 4.5 -3 0.4; hold 500; home");
+  s.station = true;
+  ASSERT_TRUE(s.until([&] { return s.nav.goal_result() == GoalResult::kReached; }, 60));
+  s.station = false;
+  s.until([] { return false; }, 5.0);
+  EXPECT_EQ(s.nav.phase(), NavPhase::kIdle);  // a short silence is normal between thick walls
+  ASSERT_TRUE(s.until([&] { return s.finished(); }, 60));
+  EXPECT_EQ(s.nav.home_cause(), HomeCause::kLinkLost);
+  EXPECT_LT(s.from_home(), 0.2);
+}
+
+TEST(Navigator, WithoutAStationSilenceIsNormal) {
+  Simulation s("launch; hold 30; land");
+  ASSERT_TRUE(s.until([&] { return s.finished(); }, 60));
+  EXPECT_EQ(s.nav.home_cause(), HomeCause::kNone);
+}
+
+TEST(Navigator, LooksWhereItWasAskedTo) {
+  Simulation s("launch");
+  ASSERT_TRUE(s.until([&] { return s.nav.phase() == NavPhase::kIdle; }, 30));
+  ASSERT_TRUE(s.nav.fly_to({-1.5, 1.5, 1.2}, -2.0));
+  ASSERT_TRUE(s.until([&] { return s.nav.goal_result() == GoalResult::kReached; }, 30));
+  EXPECT_NEAR(s.state.yaw, -2.0, 0.2);
+  EXPECT_NEAR(s.state.position.x, -1.5, 0.15);
+}
+
+TEST(Navigator, LandsOnlyWhenTheBatteryRunsLowIfThereIsNoWayHome) {
+  Simulation s("launch; go 4.5 0 0.4; hold 1; home");
+  ASSERT_TRUE(s.until([&] { return s.nav.goal_result() == GoalResult::kReached; }, 60));
+  s.boxes.push_back({{-0.1, 1.05, 0}, {0.1, 1.95, 2.6}});  // the only door falls shut
+  s.charge = 0.5;
+  s.closest = INFINITY;
+  ASSERT_TRUE(s.until([&] { return s.finished(); }, 300));
+  EXPECT_EQ(s.nav.phase(), NavPhase::kAborted);
+  EXPECT_LT(s.charge, 0.25);  // it kept looking for as long as it could
+  EXPECT_GE(s.charge, 0.20);  // but landed before the reserve was touched
+  EXPECT_GT(s.closest, 0.05);
+}
+
+TEST(Navigator, SqueezesThroughOnTheWayHomeButNotOnTheWayOut) {
+  // The door is 0.9 m wide. Now only 0.44 m of it are left, which the drone fits through but would not choose to.
+  const std::vector<buzz::testing::Box> narrower{{{-0.1, 1.05, 0}, {0.1, 1.28, 2.6}}, {{-0.1, 1.72, 0}, {0.1, 1.95, 2.6}}};
+  Simulation back("launch; go 4.5 0 0.4; hold 1; home");
+  ASSERT_TRUE(back.until([&] { return back.nav.goal_result() == GoalResult::kReached; }, 60));
+  back.boxes.insert(back.boxes.end(), narrower.begin(), narrower.end());
+  ASSERT_TRUE(back.until([&] { return back.finished(); }, 120));
+  EXPECT_EQ(back.nav.phase(), NavPhase::kDone);
+  EXPECT_LT(back.from_home(), 0.3);
+  EXPECT_GT(back.closest, 0.055);
+
+  Simulation out("launch; go 4.5 0 0.4; hold 1; home");
+  out.boxes.insert(out.boxes.end(), narrower.begin(), narrower.end());
+  EXPECT_TRUE(out.until([&] { return out.nav.goal_result() == GoalResult::kUnreachable; }, 60));
 }
 
 TEST(MissionScript, RejectsNonsense) {

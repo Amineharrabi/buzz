@@ -21,6 +21,8 @@ from typing import IO, Any
 
 import numpy as np
 import rclpy
+from gz.msgs10.actuators_pb2 import Actuators as GzActuators
+from gz.msgs10.entity_factory_pb2 import EntityFactory
 from gz.msgs10.boolean_pb2 import Boolean as GzBoolean
 from gz.msgs10.image_pb2 import Image as GzImage
 from gz.msgs10.imu_pb2 import IMU as GzImu
@@ -29,10 +31,12 @@ from gz.msgs10.odometry_pb2 import Odometry as GzOdometry
 from gz.transport13 import Node as GzNode
 from px4_msgs.msg import DistanceSensor, SensorOpticalFlow, VehicleOdometry
 from rclpy.qos import QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import Image, Imu
+from sensor_msgs.msg import BatteryState, Image, Imu
 from std_msgs.msg import Float32
 
 from sim.airframes.spec import Airframe, load
+from sim.sensors.battery import Battery
+from sim.worldgen.rubble import Rubble, RubbleFinder
 from sim.sensors.corruption import CameraModel, DepthModel, apply_panes, corrupt_image, corrupt_ranges, optical_depth
 from sim.sensors.lamp import light_fields
 from sim.sensors.small import FlowModel, RangeModel, floor_light, measure_flow, measure_range
@@ -43,6 +47,7 @@ from sim.worldgen.scene import Scene
 TOF_BINNING = 2           # real time-of-flight cameras also average neighbouring pixels to reach full range
 HAZE_GRID = (10, 16)      # rows, columns of the coarse haze estimate
 FLOW_PERIOD_S = 0.02
+BATTERY_PERIOD_S = 0.1
 HALF = math.sqrt(0.5)
 
 
@@ -87,7 +92,7 @@ class Truth:
 
 @dataclass
 class PlannedFault:
-    """A failure that starts once the drone is this far from its start: black cameras, or total darkness."""
+    """A failure that starts once the drone is this far from its start: black cameras, total darkness, a broken battery cell, or rubble on the way back."""
 
     kind: str = ""
     after_m: float = math.inf
@@ -106,6 +111,31 @@ class PlannedFault:
                 line = {"time_s": ns * 1e-9, "kind": self.kind, "seconds": self.seconds}
                 self.log.write_text(json.dumps(line).replace("Infinity", "1e9") + "\n", encoding="utf-8")
         return ns - self.start_ns < self.seconds * 1e9
+
+
+def rubble_sdf(rubble: Rubble) -> str:
+    box = "<geometry><box><size>{:.2f} {:.2f} {:.2f}</size></box></geometry>".format(*rubble.size)
+    return (f"<sdf version='1.10'><model name='rubble'><static>true</static><pose>{' '.join(f'{v:.3f}' for v in rubble.centre)} 0 0 0</pose><link name='link'>"
+            f"<collision name='collision'>{box}</collision><visual name='visual'>{box}"
+            "<material><ambient>0.5 0.45 0.4 1</ambient><diffuse>0.5 0.45 0.4 1</diffuse></material></visual></link></model></sdf>")
+
+
+class RubbleThread(threading.Thread):
+    """Blocks a narrow place behind the drone as soon as there is one that leaves it another way home."""
+
+    def __init__(self, scene: Scene, spawn: Callable[[Rubble], None]) -> None:
+        super().__init__(daemon=True)
+        self.finder, self.spawn, self.trail, self.wanted = RubbleFinder(scene), spawn, [], threading.Event()
+
+    def at(self, position: np.ndarray) -> None:
+        if position[2] > 0.4 and (not self.trail or float(np.linalg.norm(position - self.trail[-1])) > 0.1):
+            self.trail.append(position)
+
+    def run(self) -> None:
+        self.wanted.wait()
+        while not (rubble := self.finder.find(list(self.trail), self.trail[0])):
+            time.sleep(0.5)
+        self.spawn(rubble)
 
 
 class Faults:
@@ -203,10 +233,21 @@ class Gateway:
         frame = load(args.airframe)
         self.faults = Faults(frame, load_scene(args.meta) if args.meta else None, args.seed)
         self.recorder = Recorder(args.record) if args.record else None
-        self.fault = PlannedFault(args.fault, args.fault_after, args.fault_for, args.fault_log)
+        self.charge_after = args.charge_after
+        self.fault_log = args.fault_log
+        # Rubble takes its time to find a place, so it writes to the log itself once it has come down.
+        self.fault = PlannedFault(args.fault, args.fault_after, args.fault_for, None if args.fault == "blocked" else args.fault_log)
         self.truth, self.start, self.light, self.next_flow_ns = Truth(), None, 255.0, 0
         self.flow_model, self.range_model = FlowModel(), RangeModel()
         self.world, self.model = args.world, args.model
+        self.rubble = RubbleThread(self.faults.scene, self.drop) if args.fault == "blocked" and self.faults.scene else None
+        if self.rubble:
+            self.rubble.start()
+        self.battery, self.battery_failed = Battery(frame, args.charge, self.faults.rng), False
+        self.rotor_speeds, self.lamp, self.drained_ns, self.told_ns = [0.0] * 4, 0.0, 0, 0
+        self.battery_log = args.battery_log.open("w", encoding="utf-8") if args.battery_log else None
+        if self.battery_log:
+            self.battery_log.write("time_s,power_w,charge\n")
         self.node = rclpy.create_node("sensor_gateway")
         best_effort = QoSProfile(depth=3, reliability=ReliabilityPolicy.BEST_EFFORT)
         self.imu_out = self.node.create_publisher(Imu, "/drone/imu", QoSProfile(depth=200))
@@ -215,6 +256,7 @@ class Gateway:
         self.tof_out = self.node.create_publisher(Image, "/drone/tof", best_effort)
         self.flow_out = self.node.create_publisher(SensorOpticalFlow, "/fmu/in/sensor_optical_flow", best_effort)
         self.range_out = self.node.create_publisher(DistanceSensor, "/fmu/in/distance_sensor", best_effort)
+        self.battery_out = self.node.create_publisher(BatteryState, "/drone/battery", best_effort)
         self.truth_out = self.node.create_publisher(VehicleOdometry, "/fmu/in/vehicle_visual_odometry", best_effort) if args.truth else None
         self.node.create_subscription(Float32, "/drone/lamp", self.on_lamp, 1)
         self.waiting: dict[str, dict[int, np.ndarray]] = {"left": {}, "right": {}}
@@ -228,6 +270,7 @@ class Gateway:
         subscriptions: list[tuple[Any, str, Callable[[Any], None]]] = [
             (GzImu, f"{base}/imu_sensor/imu", self.on_imu),
             (GzOdometry, "/truth/odometry", self.on_truth),
+            (GzActuators, f"/{args.model}/command/motor_speed", self.on_motors),
             (GzImage, "/drone/stereo/left", lambda m: self.on_image("left", m)),
             (GzImage, "/drone/stereo/right", lambda m: self.on_image("right", m)),
             (GzImage, "/drone/tof", self.tof_worker.put),
@@ -259,8 +302,44 @@ class Gateway:
         if ns >= self.next_flow_ns:
             self.next_flow_ns = ns + int(FLOW_PERIOD_S * 1e9)
             self.publish_flow(ns, position, turn, velocity, rate)
+            self.drain_battery(ns)
+            if self.rubble:
+                self.rubble.at(position)
+                if float(np.linalg.norm((position - self.start)[:2])) >= self.fault.after_m:
+                    self.rubble.wanted.set()
             if self.truth_out:
                 self.publish_truth(ns, position, turn @ velocity, ned_attitude(q.w, q.x, q.y, q.z))
+
+    def drop(self, rubble: Rubble) -> None:
+        request = EntityFactory(sdf=rubble_sdf(rubble), name="rubble")
+        done, reply = self.gz.request(f"/world/{self.world}/create", request, EntityFactory, GzBoolean, 5000)
+        line = {"time_s": self.newest_ns * 1e-9, "kind": "blocked", "seconds": 1e9, "centre": rubble.centre.tolist(), "size": rubble.size.tolist(),
+                "done": bool(done and reply.data)}
+        print(json.dumps(line))
+        if self.fault_log:
+            self.fault_log.write_text(json.dumps(line) + "\n", encoding="utf-8")
+
+    def on_motors(self, msg: Any) -> None:
+        self.rotor_speeds = list(msg.velocity)
+
+    def drain_battery(self, ns: int) -> None:
+        """Counts what the rotors use, and tells the drone what its gauge shows."""
+        if self.drained_ns:
+            self.battery.step((ns - self.drained_ns) * 1e-9, self.rotor_speeds, self.lamp)
+        self.drained_ns = ns
+        if self.fault.kind == "battery" and not self.battery_failed and self.is_failing(ns):
+            self.battery_failed = True
+            self.battery.charge = min(self.battery.charge, self.charge_after)
+        if ns - self.told_ns < BATTERY_PERIOD_S * 1e9:
+            return
+        self.told_ns = ns
+        shown, out = self.battery.reading(), BatteryState()
+        out.header.stamp.sec, out.header.stamp.nanosec = divmod(ns, 1_000_000_000)
+        out.voltage, out.current, out.percentage, out.present = shown.voltage, -shown.current, shown.charge, True
+        self.battery_out.publish(out)
+        if self.battery_log:
+            self.battery_log.write(f"{ns * 1e-9:.3f},{self.battery.power_w:.2f},{self.battery.charge:.5f}\n")
+            self.battery_log.flush()
 
     def publish_truth(self, ns: int, position: np.ndarray, velocity: np.ndarray, attitude: tuple[float, ...]) -> None:
         """Let PX4 steer by the true position. Only for making clean recordings."""
@@ -309,6 +388,7 @@ class Gateway:
 
     def on_lamp(self, msg: Float32) -> None:
         """Turn the drone's lamp up or down in Gazebo."""
+        self.lamp = float(msg.data)
         light = GzLight(name="lamp", type=GzLight.SPOT)
         light_fields(light, float(msg.data))
         done, reply = self.gz.request(f"/world/{self.world}/light_config", light, GzLight, GzBoolean, 1000)
@@ -332,7 +412,7 @@ class Gateway:
     def publish_pair(self, pair: tuple[int, np.ndarray, np.ndarray]) -> None:
         ns, left, right = pair
         self.light = float(left[::8, ::8].mean())
-        if self.is_failing(ns):
+        if self.is_failing(ns) and self.fault.kind in ("cameras", "darkness"):
             left, right = np.zeros_like(left), np.zeros_like(right)
         left, right = self.faults.stereo(left, right, *self.truth.pose(ns))
         self.left_out.publish(self.image(ns, left, "mono8", "camera_left"))
@@ -374,7 +454,10 @@ def main() -> None:
     parser.add_argument("--truth", action="store_true", help="let PX4 steer by the true position instead of vision")
     parser.add_argument("--record", type=Path, help="also save stereo and IMU data here")
     parser.add_argument("--seed", type=int, default=0)
-    parser.add_argument("--fault", choices=["cameras", "darkness"], default="", help="what fails during the flight")
+    parser.add_argument("--charge", type=float, default=1.0, help="of the battery at the start, 0 to 1")
+    parser.add_argument("--charge-after", type=float, default=0.4, help="charge that is left when the battery fails")
+    parser.add_argument("--battery-log", type=Path)
+    parser.add_argument("--fault", choices=["cameras", "darkness", "battery", "blocked"], default="", help="what fails during the flight")
     parser.add_argument("--fault-after", type=float, default=math.inf, help="metres from the start at which it fails")
     parser.add_argument("--fault-for", type=float, default=math.inf, help="seconds it stays broken")
     parser.add_argument("--fault-log", type=Path)

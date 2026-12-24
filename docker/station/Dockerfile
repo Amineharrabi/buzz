@@ -2,9 +2,10 @@
 FROM ubuntu:24.04 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends g++ python3-dev python3-pybind11 pybind11-dev liboctomap-dev protobuf-compiler \
  && rm -rf /var/lib/apt/lists/*
-COPY station/mapping/octo.cpp /src/
+COPY station/mapping/octo.cpp station/exploring/views.cpp /src/
 RUN mkdir -p /opt/buzz_station && g++ -O3 -std=c++20 -shared -fPIC -Wall -Wextra $(python3 -m pybind11 --includes) /src/octo.cpp \
-      -o /opt/buzz_station/buzz_octomap$(python3-config --extension-suffix) -loctomap -loctomath
+      -o /opt/buzz_station/buzz_octomap$(python3-config --extension-suffix) -loctomap -loctomath \
+ && g++ -O3 -std=c++20 -shared -fPIC -Wall -Wextra $(python3 -m pybind11 --includes) /src/views.cpp -o /opt/buzz_station/buzz_views$(python3-config --extension-suffix)
 COPY interfaces/link.proto /src/
 RUN protoc -I/src --python_out=/opt/buzz_station /src/link.proto
 
@@ -17,3 +18,14 @@ WORKDIR /buzz
 COPY station /buzz/station
 ENTRYPOINT ["python3"]
 CMD ["-m", "station.serve"]
+
+# The fast tier of the simulator: the station plus the drone's own pilot code. Not part of the product.
+FROM build AS fast-build
+COPY onboard/buzz_core /src/buzz_core
+COPY sim/fastsim/pilot.cpp /src/
+RUN mkdir -p /opt/buzz_fast && g++ -O3 -std=c++20 -shared -fPIC -Wall -Wextra $(python3 -m pybind11 --includes) -I/src/buzz_core/include \
+      /src/pilot.cpp /src/buzz_core/src/*.cpp -o /opt/buzz_fast/buzz_fast$(python3-config --extension-suffix)
+
+FROM station AS fast
+COPY --from=fast-build /opt/buzz_fast /opt/buzz_fast
+ENV PYTHONPATH=/opt/buzz_station:/opt/buzz_fast:/buzz

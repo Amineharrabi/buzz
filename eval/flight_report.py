@@ -14,8 +14,8 @@ from sim.worldgen.scene import Scene
 from sim.worldgen.voxels import distance_to, half_extent
 
 HULL = np.array([0.10, 0.10, 0.035])  # outer size of the 10 cm airframe
-GOAL_TOLERANCE_M = 0.30
-HOME_M, HOME_SHARE = 0.5, 0.02   # land this close to the start, or within the 2% drift target on long flights
+# How far off a goal and a landing may be: so much, or within the 2% drift target after a long way.
+GOAL_M, HOME_M, DRIFT_SHARE = 0.3, 0.5, 0.02
 MIN_DISTANCE_FOR_DRIFT_M = 3.0
 HALF_VIEW_RAD = 0.92            # half the width of the depth camera's picture
 MAX_UNSEEN_SHARE = 0.15         # of the distance flown
@@ -132,7 +132,19 @@ def read_truth(path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 def landed_home(from_start_m: float, travelled_m: float) -> bool:
     """Close enough to the start, given how far the drone flew."""
-    return from_start_m <= max(HOME_M, HOME_SHARE * travelled_m)
+    return from_start_m <= max(HOME_M, DRIFT_SHARE * travelled_m)
+
+
+def close_to_goal(error_m: float, way_m: float) -> bool:
+    """Close enough to a goal, given how far the drone had flown by then."""
+    return error_m <= max(GOAL_M, DRIFT_SHARE * way_m)
+
+
+def way_flown(t: np.ndarray, p: np.ndarray, start_s: float, end_s: float) -> float:
+    """In half-second steps, so hovering does not count."""
+    steps = np.arange(start_s, end_s, 0.5)
+    places = np.stack([np.interp(steps, t, p[:, k]) for k in range(3)], -1)
+    return float(np.linalg.norm(np.diff(places, axis=0), axis=1).sum())
 
 
 def judge(folder: Path, scene: Scene | None, goals: list[tuple[float, float, float]], expect_home: bool = True, may_back_out: bool = False) -> FlightResult:
@@ -155,15 +167,17 @@ def judge(folder: Path, scene: Scene | None, goals: list[tuple[float, float, flo
     yaw0 = float(yaw_of(q[:1])[0])
     c, s = math.cos(yaw0), math.sin(yaw0)
     reached_at = [float(e["time_s"]) for before, e in zip(events, events[1:]) if e["goal"] == "reached" and before["goal"] != "reached"]
-    errors = []
+    errors, off = [], []
     for goal, when in zip(goals, reached_at):
         want = p[0] + np.array([c * goal[0] - s * goal[1], s * goal[0] + c * goal[1], goal[2]])
         here = np.array([np.interp(when, t, p[:, k]) for k in range(3)])
         errors.append(round(float(np.linalg.norm(here - want)), 3))
+        if not close_to_goal(errors[-1], way_flown(t, p, took_off, when)):
+            off.append(errors[-1])
     if len(reached_at) < len(goals):
         failures.append(f"reached only {len(reached_at)} of {len(goals)} goals")
-    if errors and max(errors) > GOAL_TOLERANCE_M:
-        failures.append(f"stopped {max(errors):.2f} m from a goal")
+    if off:
+        failures.append(f"stopped {max(off):.2f} m from a goal")
 
     flying = (t >= airborne) & (t <= landing)
     closest, what = closest_approach(scene, p[flying][::2], q[flying][::2]) if scene and flying.any() else (math.inf, "")

@@ -13,6 +13,7 @@ struct FollowConfig {
   double acceleration{0.8};    // m/s^2
   double braking{1.0};         // m/s^2, used to plan stops
   double creep_speed{0.15};    // into space that has not been seen yet
+  double narrow_speed{0.3};    // where there is hardly room
   double look_ahead_m{0.8};    // the nose points at the path this far ahead
   double turn_rate{1.2};       // rad/s
   double turn_first_rad{0.6};  // with the nose this far off the drone waits, with less it slows down

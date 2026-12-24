@@ -174,3 +174,89 @@ TEST(Planner, StaysWithinItsTimeBudget) {
   RecordProperty("plan_ms", std::to_string(ms));
   EXPECT_LT(ms, 200.0);
 }
+
+namespace {
+
+// One long room with a wall across it. The only way past the wall is a gap at the far end, first away from the goal.
+std::vector<buzz::testing::Box> long_detour(bool open) {
+  std::vector<buzz::testing::Box> boxes{{{-7, -7, -0.2}, {7, 7, 0.0}}, {{-7, -7, 2.6}, {7, 7, 2.8}},
+                                        {{-7, -7, 0}, {-6.9, 7, 2.6}}, {{6.9, -7, 0}, {7, 7, 2.6}},
+                                        {{-7, -7, 0}, {7, -6.9, 2.6}}, {{-7, 6.9, 0}, {7, 7, 2.6}}};
+  boxes.push_back({{-0.1, -7, 0}, {0.1, open ? 5.5 : 7.0, 2.6}});
+  return boxes;
+}
+
+VoxelMap seen_from_one_side(const std::vector<buzz::testing::Box>& boxes) {
+  VoxelMap map;
+  for (int i = 0; i < 3; ++i) {
+    for (const Vec3 at : {Vec3{-3.0, -4.0, 1.2}, Vec3{-1.5, 0.0, 1.2}, Vec3{-3.0, 4.0, 1.2}, Vec3{-1.0, -5.0, 1.2}}) buzz::testing::look_around(map, boxes, at);
+  }
+  return map;
+}
+
+}  // namespace
+
+TEST(Planner, FindsLongDetoursThroughUnseenSpace) {
+  const VoxelMap map = seen_from_one_side(long_detour(true));
+  Planner planner;
+  planner.set_unknown_cost(10.0);
+  std::vector<Vec3> path;
+  ASSERT_EQ(planner.plan(map, {-1, -5, 1.2}, {3, -5, 1.2}, path), PlanResult::kFound);
+  EXPECT_TRUE(planner.used_overview());
+  EXPECT_LT(planner.cells_searched(), 20000);
+  EXPECT_GE(closest(path, long_detour(true)), 0.05);
+}
+
+TEST(Planner, KnowsWhenAClosetHasNoDoor) {
+  // Starting outside, a plain search would have to look everywhere else before it knows.
+  const std::vector<buzz::testing::Box> closet{{{-1, -1, -0.2}, {1, 1, 0}}, {{-1, -1, 2.0}, {1, 1, 2.2}}, {{-1.2, -1, 0}, {-1, 1, 2}},
+                                               {{1, -1, 0}, {1.2, 1, 2}}, {{-1, -1.2, 0}, {1, -1, 2}}, {{-1, 1, 0}, {1, 1.2, 2}}};
+  VoxelMap map;
+  for (int i = 0; i < 3; ++i) buzz::testing::look_around(map, closet, {0, 0, 1});
+  Planner planner;
+  std::vector<Vec3> path;
+  EXPECT_EQ(planner.plan(map, {4, 0, 1}, {0, 0, 1}, path), PlanResult::kNoPath);
+}
+
+// A block of the overview must not reach past a thin wall, whatever its angle, or the search trusts a way that is not there.
+// The floor behind a wall is often out of sight. What lies below it is not a way to the other side.
+TEST(Planner, DoesNotTunnelBelowAWall) {
+  const std::vector<buzz::testing::Box> street{{{-20, -20, 0}, {0, 20, 9.9}}};  // a wall that begins at x=0, on ground it cannot see
+  VoxelMap map;
+  map.restart_at({3, 0, 0.05});
+  for (int i = 0; i < 3; ++i) buzz::testing::look_around(map, street, {3, 0, 1.0});
+  EXPECT_TRUE(map.blocked(map.cell({6, 6, -0.4})));
+  EXPECT_FALSE(map.blocked(map.cell({6, 6, 1.0})));
+  EXPECT_FALSE(map.blocked(map.cell({3.5, 0, -0.4})));  // seen to be free, as in a stairwell going down
+}
+
+TEST(VoxelMap, KnowsNothingAboutPlacesOutside) {
+  const VoxelMap map;
+  for (const Vec3& far : {Vec3{500, 0, 1}, Vec3{-500, 0, 1}, Vec3{0, 500, 1}, Vec3{0, 0, 500}, Vec3{0, 0, -500}}) {
+    EXPECT_FALSE(map.occupied(map.cell(far)));
+    EXPECT_FALSE(map.known(map.cell(far)));
+    EXPECT_TRUE(map.blocked(map.cell(far)));
+  }
+}
+
+TEST(Planner, SlantingWallsDoNotLeak) {
+  VoxelMap map;
+  std::vector<VoxelMap::Ray> rays;
+  for (double along = -8.0; along <= 8.0; along += 0.03) {
+    for (double z = -0.9; z <= 9.9; z += 0.05) rays.push_back({{0.7 * along, 0.7 * along, z}, true});
+  }
+  // A closed triangle: the slanting wall and the two edges of a corner.
+  for (double x = -5.6; x <= 5.6; x += 0.05) {
+    for (double z = -0.9; z <= 9.9; z += 0.05) {
+      rays.push_back({{x, -5.6, z}, true});
+      rays.push_back({{5.6, x, z}, true});
+    }
+  }
+  for (const auto& ray : rays) {
+    for (int i = 0; i < 2; ++i) map.insert(ray.end, {ray});
+  }
+  map.allow_squeezing(true);
+  Planner planner;
+  std::vector<Vec3> path;
+  EXPECT_EQ(planner.plan(map, {-3, 3, 1}, {3, -3, 1}, path), PlanResult::kNoPath);
+}

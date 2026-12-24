@@ -22,6 +22,7 @@ ROTOR_SLOWDOWN = 50
 # A small MEMS motion sensor after calibration: a leftover offset that differs at every start, and a slow wander.
 # Without them dead reckoning looks far too good. Typical for the BMI270 class, not measured on a real part.
 # Offsets are standard deviations, the wander is a random walk per square root of a second.
+# Gazebo lets the offset fade with the same time constant as the wander. It stands in for a sensor that warms up, see D58.
 GYRO_OFFSET, GYRO_WANDER = 0.003, 2e-5   # rad/s
 ACCEL_OFFSET, ACCEL_WANDER = 0.03, 3e-4  # m/s^2
 WANDER_S = 300.0
@@ -158,6 +159,10 @@ def px4_airframe(frame: Airframe, model: str) -> str:
         ("EKF2_EVP_NOISE", 0.02), ("EKF2_EVV_NOISE", 0.05), ("EKF2_EVA_NOISE", 0.02),
         # A downward flow and range sensor takes over when vision fails.
         ("EKF2_OF_CTRL", 1), ("EKF2_OF_DELAY", 0), ("EKF2_RNG_CTRL", 1), ("EKF2_RNG_DELAY", 0), ("SENS_FLOW_ROT", 0),
+        # But it must not give the height. Near the ground PX4 prefers it to vision, and then takes every step, table and
+        # slab edge below for a change of its own height. So that is only allowed below 1 cm, and without vision the
+        # barometer gives the height. Its default noise of 3.5 m is meant for wind.
+        ("EKF2_RNG_A_HMAX", 0.01), ("EKF2_BARO_NOISE", 0.5),
         # No pilot radio and no ground station: the onboard layer flies in offboard mode.
         ("COM_RC_IN_MODE", 4), ("COM_RCL_EXCEPT", 4), ("NAV_DLL_ACT", 0), ("NAV_RCL_ACT", 0),
         # Message times stay in simulation time instead of being mapped to the wall clock.

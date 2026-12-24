@@ -39,7 +39,9 @@ VoxelMap::VoxelMap(MapConfig config) : config_(config) {
 
 void VoxelMap::restart_at(const Vec3& centre) {
   corner_ = centre - Vec3{config_.size.x / 2, config_.size.y / 2, config_.below_start};
+  above_ground_ = cell(centre + Vec3{0.0, 0.0, kOverGroundM}).z;
   evidence_.assign(evidence_.size(), kUnknown);
+  spots_.assign(evidence_.size(), {});
   hard_.assign(evidence_.size(), 0);
   soft_.assign(evidence_.size(), 0);
 }
@@ -97,10 +99,37 @@ Vec3 VoxelMap::centre(const Cell& c) const {
   return corner_ + Vec3{(c.x + 0.5) * config_.voxel, (c.y + 0.5) * config_.voxel, (c.z + 0.5) * config_.voxel};
 }
 
+Vec3 VoxelMap::surface(const Cell& c) const {
+  const auto& off = spots_[index(c)].off;
+  const double unit = config_.voxel / 254.0;
+  return centre(c) + Vec3{off[0] * unit, off[1] * unit, off[2] * unit};
+}
+
+void VoxelMap::remember_surface(const Cell& c, const Vec3& p) {
+  Spot& spot = spots_[index(c)];
+  if (spot.sightings >= kSightings) return;
+  ++spot.sightings;
+  const Vec3 d = p - centre(c);
+  const std::array<double, 3> seen{d.x, d.y, d.z};
+  for (std::size_t i = 0; i < 3; ++i) {
+    const double unit = seen[i] / config_.voxel * 254.0;
+    spot.off[i] = static_cast<std::int8_t>(std::clamp(std::lround(spot.off[i] + (unit - spot.off[i]) / spot.sightings), -127L, 127L));
+  }
+}
+
 double VoxelMap::crowding(const Cell& c) const {
   if (!inside(c)) return 1.0;
+  if (squeezing_ && hard_[index(c)] > 0) return kSqueeze;
   // A flat wall fills a bit less than half of the ball around the drone.
   return std::min(1.0, 3.0 * soft_[index(c)] / static_cast<double>(soft_kernel_.size()));
+}
+
+bool VoxelMap::touching(const Cell& c) const {
+  for (const Cell& s : {Cell{0, 0, 0}, Cell{1, 0, 0}, Cell{-1, 0, 0}, Cell{0, 1, 0}, Cell{0, -1, 0}, Cell{0, 0, 1}, Cell{0, 0, -1}}) {
+    const Cell n{c.x + s.x, c.y + s.y, c.z + s.z};
+    if (inside(n) && occupied(n)) return true;
+  }
+  return false;
 }
 
 void VoxelMap::mark_near(const Cell& c, int sign) {
@@ -167,7 +196,10 @@ void VoxelMap::insert(const Vec3& origin, const std::vector<Ray>& rays, bool dus
   };
   for (const Ray& ray : rays) {
     const Cell end = cell(ray.end);
-    if (ray.hit && inside(end)) ++touch(end).hits;
+    if (ray.hit && inside(end)) {
+      ++touch(end).hits;
+      remember_surface(end, ray.end);
+    }
     walk(origin, ray.end, [&](const Cell& c) {
       if (!inside(c)) return false;
       if (ray.empty && !known(c)) return true;
@@ -203,6 +235,15 @@ bool VoxelMap::clear_line(const Vec3& a, const Vec3& b) const {
     return clear;
   });
   return clear && !blocked(cell(b));
+}
+
+bool VoxelMap::seen_line(const Vec3& a, const Vec3& b) const {
+  bool clear = true;
+  walk(a, b, [&](const Cell& c) {
+    clear = !blocked(c) && known(c);
+    return clear;
+  });
+  return clear && !blocked(cell(b)) && known(cell(b));
 }
 
 }  // namespace buzz

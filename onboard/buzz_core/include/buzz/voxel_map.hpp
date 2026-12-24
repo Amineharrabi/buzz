@@ -50,6 +50,8 @@ class VoxelMap {
   bool inside(const Cell& c) const;
   Cell cell(const Vec3& p) const;
   Vec3 centre(const Cell& c) const;
+  // Where inside its voxel a surface was seen, on average of the first sightings. Before drift could blur it.
+  Vec3 surface(const Cell& c) const;
   std::size_t index(const Cell& c) const {
     return (static_cast<std::size_t>(c.x) * static_cast<std::size_t>(shape_.y) + static_cast<std::size_t>(c.y)) *
                static_cast<std::size_t>(shape_.z) + static_cast<std::size_t>(c.z);
@@ -58,14 +60,27 @@ class VoxelMap {
   Cell shape() const { return shape_; }
   double voxel() const { return config_.voxel; }
 
-  bool occupied(const Cell& c) const { return evidence_[index(c)] >= kOccupied; }
-  bool known(const Cell& c) const { return evidence_[index(c)] != kUnknown; }
+  // Nothing is known about places outside the map.
+  bool occupied(const Cell& c) const { return inside(c) && evidence_[index(c)] >= kOccupied; }
+  bool known(const Cell& c) const { return inside(c) && evidence_[index(c)] != kUnknown; }
   // True if the drone would touch, or nearly touch, something with its centre here. Outside the map counts as blocked.
-  bool blocked(const Cell& c) const { return !inside(c) || hard_[index(c)] > 0; }
-  // 0 in the open, up to 1 right next to an obstacle.
+  bool blocked(const Cell& c) const {
+    return !inside(c) || underground(c) || (hard_[index(c)] > 0 && (!squeezing_ || !known(c) || touching(c)));
+  }
+  // The drone started on the ground, so unseen space that low is taken for ground. Without this it plans tunnels below
+  // walls when it looks for another way home. Stairs down into a cellar are fine as soon as it has seen them.
+  bool underground(const Cell& c) const { return c.z < above_ground_ && !known(c); }
+  // On the way home the drone may go through gaps that are a little too narrow for comfort: it came in through one,
+  // and since then its position has drifted a few centimetres. Such places cost a lot, so any wider way wins.
+  // Only through what it has seen to be free: next to every wall there are unseen cracks that lead nowhere.
+  void allow_squeezing(bool allowed) { squeezing_ = allowed; }
+  bool narrow(const Cell& c) const { return inside(c) && hard_[index(c)] > 0; }
+  // 0 in the open, up to 1 right next to an obstacle, more where the drone has to squeeze through.
   double crowding(const Cell& c) const;
   // True if the drone can fly straight from a to b without coming near anything it has seen.
   bool clear_line(const Vec3& a, const Vec3& b) const;
+  // The same, and all of it was seen to be free.
+  bool seen_line(const Vec3& a, const Vec3& b) const;
   // True if something solid lies between two cells. Neither end counts.
   bool solid_between(const Cell& a, const Cell& b) const;
 
@@ -81,7 +96,15 @@ class VoxelMap {
   static constexpr std::int8_t kHit = 3;  // two sightings make an obstacle, so one false echo does not
 
   static constexpr double kDustReachM = 1.7;    // further away dust echoes are too weak to be seen
+  static constexpr double kSqueeze = 4.0;       // crowding in a narrow place
   static constexpr double kSolidShare = 0.15;  // of the rays through a voxel. Dust stays below 0.07
+
+  struct Spot {  // place inside a voxel, in 1/254 of its size from the centre
+    std::array<std::int8_t, 3> off{};
+    std::uint8_t sightings{0};
+  };
+  static constexpr int kSightings = 40;
+  static constexpr double kOverGroundM = 0.2;
 
   struct Touch {
     Cell cell;
@@ -90,7 +113,10 @@ class VoxelMap {
     bool seen{false};          // by more than empty rays
   };
 
+  // Something solid is in this cell or the next.
+  bool touching(const Cell& c) const;
   void change(const Cell& c, int delta);
+  void remember_surface(const Cell& c, const Vec3& p);
   void mark_near(const Cell& c, int sign);
   template <typename Visit>
   void walk(const Vec3& from, const Vec3& to, Visit visit) const;
@@ -98,7 +124,9 @@ class VoxelMap {
   MapConfig config_;
   Cell shape_{};
   Vec3 corner_{};
+  int above_ground_{0};  // the lowest layer of cells that is not taken for ground
   std::vector<std::int8_t> evidence_;
+  std::vector<Spot> spots_;
   std::vector<std::uint16_t> hard_;  // number of occupied voxels within hard_radius
   std::vector<std::uint16_t> soft_;
   std::vector<Cell> hard_kernel_;
@@ -106,6 +134,7 @@ class VoxelMap {
   std::vector<std::uint32_t> touched_;  // place in touched_list_ plus one, during the current insert
   std::vector<Touch> touched_list_;
   std::uint32_t pictures_{0};
+  bool squeezing_{false};
 };
 
 }  // namespace buzz

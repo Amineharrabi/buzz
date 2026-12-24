@@ -5,10 +5,10 @@ operator's chest, explores a building without GPS, maps it, and comes back by it
 
 Scouting, perception and navigation only. A heat marker on the map is the most the thermal camera does.
 
-**Status: M3, mapping.** The drone flies on its own stereo cameras and motion sensor, with no GPS, no compass and
-no radio link. It flies to a goal inside a damaged building, avoids what it sees, notices when vision fails, and retraces
-its path home. The station turns the drone's depth pictures into a floor plan per storey and takes the drift out. The drone
-does not explore by itself yet; that is M4.
+**Status: M4, exploring and coming home.** The drone flies on its own stereo cameras and motion sensor, with no GPS and no
+compass. The station turns its depth pictures into a floor plan per storey, takes the drift out, and sends it to where most is
+still unseen. The drone comes home by itself: when the building is explored, when the operator recalls it, when just enough
+battery is left, when the radio link or its vision fails, and also when the way it came is blocked.
 
 ## Requirements
 
@@ -30,10 +30,14 @@ python buzz.py sim --world 7 # start in front of building 7 instead of the empty
 python buzz.py go --world 7  # fly to a goal in building 7 and back, on the drone's own vision
                              # add --record to keep camera and IMU data for vio_replay
                              # add --level 1 for a goal upstairs
+python buzz.py scout --world 8 # explore building 8 until the drone has to come home (5 to 8 minutes)
+                             # add --recall-after 40 to call it back early
 python buzz.py test unit     # unit tests
+python buzz.py test fast     # 144 whole missions without the simulator: 24 buildings, 6 kinds of trouble (about 10 minutes)
+                             # add --world 3 --fault blocked to fly only one
 python buzz.py test maps     # map all 24 buildings without the simulator, with 1% drift (about 2 minutes, the first time 6)
-python buzz.py test sim      # 18 simulated flights, two at a time except for the two that measure CPU (about 15 minutes)
-                             # add hover, fail, go or up to fly only one group
+python buzz.py test sim      # 24 simulated flights, two at a time except for the three that measure CPU (30 to 45 minutes)
+                             # add hover, fail, go, up or scout to fly only one group
 python buzz.py bench         # camera rendering speed
 ```
 
@@ -56,6 +60,19 @@ the true walls (blue) and the true path (red) on top. To rebuild maps from recor
 docker run --rm -v .:/buzz:ro buzz/station -m eval.remap eval/runs/<run> eval/runs/<another run>
 ```
 
+### Two tiers of simulation
+
+| | Full tier | Fast tier |
+|---|---|---|
+| Command | `buzz.py go`, `scout`, `test sim` | `buzz.py test fast` |
+| Flight controller | PX4 | none: the drone follows its commands with a delay |
+| Position | OKVIS2-X on rendered cameras | the truth plus drift, fitted to flights of the full tier |
+| Depth | rendered, then given sensor faults | ray-cast, then given the same sensor faults |
+| Pilot and station | the real code | the same real code |
+| Good for | everything | decisions: exploring, battery, coming home |
+
+Results always say which tier they come from.
+
 ### Tuning visual odometry
 
 A recorded flight can be replayed without the simulator, as often as needed:
@@ -70,10 +87,10 @@ docker run --rm -v .:/buzz:ro -w /buzz --entrypoint python3 buzz/sim -m eval.vio
 | Folder | What it holds |
 |---|---|
 | `onboard/` | Runs on the drone. `buzz_core` holds the decisions in plain C++, `buzz_vio` wraps OKVIS2-X, `buzz_onboard` connects both to ROS 2 |
-| `station/` | Runs on the operator's computer: mapping, later exploration and the phone server. Needs no ROS |
+| `station/` | Runs on the operator's computer: mapping, exploration, and later the phone server. Needs no ROS |
 | `ui/` | Phone web app (from M7) |
 | `interfaces/` | Messages between the layers |
-| `sim/` | Building generator, sensor faults, drone model, truth recorder, benchmark |
+| `sim/` | Building generator, sensor faults, battery, drone model, truth recorder, benchmark, and the fast tier in `fastsim/` |
 | `eval/` | Judges flights using simulator truth |
 | `runner/` | Starts and watches test flights |
 | `config/` | Airframe specs, and the visual odometry settings generated from them |

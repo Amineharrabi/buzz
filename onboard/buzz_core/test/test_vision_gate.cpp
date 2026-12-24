@@ -30,6 +30,7 @@ struct Bench {
       flow.on_flow({t, 0.05, 0.0, flow_speed * 0.05 / height, 0.0, 0.0, 0.0, dark ? 0 : 200});
       e.matched_enough = good;
       e.barely_matched = weak;
+      e.age_s = age;
       out = gate.on_estimate(e, autopilot, flow);
     }
     return out;
@@ -38,6 +39,7 @@ struct Bench {
   double travelled{0.0};
   double height{1.0};
   bool weak{false};  // only counts while matches are not good
+  double age{0.0};   // of the pictures when they have been worked out
   bool dark{false};  // the flow sensor sees nothing
 };
 
@@ -80,6 +82,20 @@ TEST(VisionGate, AJumpCutsItOffAtOnce) {
   EXPECT_FALSE(s.run(0.05, {{1.0, 0, 0}, {}}, true));
 }
 
+// The autopilot throws old measurements away, so it is not flying on vision any more, however good that is.
+TEST(VisionGate, DoesNotTrustPicturesThatComeTooLate) {
+  Bench s;
+  s.age = 0.2;
+  s.run(2.0, {}, true);
+  EXPECT_EQ(s.gate.trust(), Trust::kGood);
+  s.age = 0.38;
+  s.run(1.0, {}, true);
+  EXPECT_EQ(s.gate.trust(), Trust::kShaky);
+  s.age = 0.1;
+  s.run(1.5, {}, true);
+  EXPECT_EQ(s.gate.trust(), Trust::kGood);
+}
+
 TEST(VisionGate, SilenceIsNoticed) {
   Bench s;
   s.run(2.0, {}, true);
@@ -100,6 +116,27 @@ TEST(VisionGate, CutsOffVisionThatRunsAway) {
   s.vision_speed = 0.6;
   EXPECT_FALSE(s.run(1.0, {}, true));
   EXPECT_EQ(s.gate.cause(), "disagreement");
+}
+
+// This happened at the top of the stairs in building 10: well matched, and up to 0.3 m/s too fast.
+TEST(VisionGate, NoticesASlowSlideAndSaysHowFarItWent) {
+  Bench s;
+  s.run(2.0, {}, true);
+  EXPECT_EQ(s.gate.slid_m(), 0.0);
+  s.flow_speed = 0.5;
+  s.vision_speed = 0.65;
+  EXPECT_FALSE(s.run(3.5, {}, true));
+  EXPECT_EQ(s.gate.cause(), "disagreement");
+  EXPECT_NEAR(s.gate.slid_m(), 0.37, 0.05);
+}
+
+TEST(VisionGate, ToleratesTheUsualSmallDifferences) {
+  Bench s;
+  s.run(2.0, {}, true);
+  s.flow_speed = 0.7;
+  s.vision_speed = 0.76;  // a flow sensor whose scale is 8% off
+  EXPECT_TRUE(s.run(20.0, {}, true));
+  EXPECT_EQ(s.gate.slid_m(), 0.0);
 }
 
 TEST(VisionGate, DoesNotTakeVisionBackWithAWrongSpeed) {
