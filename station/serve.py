@@ -7,8 +7,11 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import queue
 import resource
+import secrets
+import select
 import signal
 import socket
 import threading
@@ -18,60 +21,78 @@ from types import FrameType
 from typing import Any
 
 from station.commander import Commander, Request
-from station.link import HEARTBEAT, BrokenStream, from_socket, pack, to_scan
+from station.link import BrokenStream, to_scan
 from station.mapping.layout import save_layout
 from station.mapping.mapper import Mapper
+from station.radio import RadioEnd
 
 REFRESH_S = 0.5
 THINK_S = 0.1
-HEARTBEAT_S = 0.5
+PACE = float(os.environ.get("BUZZ_PACE") or 1)  # a simulation that runs slower than life slows the station's clock down as well
+BEHIND = 5           # scans that wait for their turn. With more, the map is too old to choose a goal by
+POLL_S = 0.01
+LARGEST = 65_535
+
+
+def clock() -> float:
+    """Seconds, from any start."""
+    return time.monotonic() * PACE
 
 
 class Station:
-    """Everything the station knows about this flight. Scans it already has are skipped, so a reconnect does no harm."""
+    """Everything the station knows about this flight."""
 
     def __init__(self, save: Path | None = None, recall_after_s: float | None = None) -> None:
-        self.commander, self.save = Commander(Mapper()), save
-        self.next_scan = 0
+        self.commander, self.save = Commander(Mapper(), first_id=int(time.time())), save
+        self.drone = 0  # the number of its start, see station/radio.py
         self.status: Any = None
+        self.unreadable = 0
         self.log = (save / "station.jsonl").open("w", encoding="utf-8") if save else None
         self.requests = (save / "requests.jsonl").open("w", encoding="utf-8") if save else None
         self.refreshed_s = 0.0
-        self.started_s = time.monotonic()
+        self.started_s = clock()
         self.recall_after_s, self.left_s = recall_after_s, None
 
     @property
     def mapper(self) -> Mapper:
         return self.commander.mapper
 
-    def take(self, message: Any) -> None:
-        kind = message.WhichOneof("what")
-        if kind == "status":
-            self.status = message.status
-        elif kind == "scan" and message.scan.seq >= self.next_scan:
-            self._take_scan(message.scan)
-
-    def _take_scan(self, message: Any) -> None:
-        scan = to_scan(message, self.mapper.camera)
-        self.next_scan = scan.seq + 1
+    def take_scan(self, message: Any, drone: int = 0) -> None:
+        """Scans have to come in order, see station/radio.py."""
+        if drone != self.drone:
+            self._new_flight(drone)
+        try:
+            scan = to_scan(message, self.mapper.camera)
+        except BrokenStream:
+            self.unreadable += 1  # one picture less
+            return
         started = time.perf_counter()
         cells = self.commander.take(scan)
         added = time.perf_counter()
-        redrawn = time.monotonic() - self.refreshed_s >= REFRESH_S
+        redrawn = clock() - self.refreshed_s >= REFRESH_S
         if redrawn:
             self.mapper.refresh()
-            self.refreshed_s = time.monotonic()
+            self.refreshed_s = clock()
         self._note(scan.seq, scan.time_s, cells, added - started, time.perf_counter() - added if redrawn else 0.0)
 
-    def think(self, now_s: float) -> Request | None:
+    def _new_flight(self, drone: int) -> None:
+        """The drone has started again somewhere, with a frame of its own. That needs a new map."""
+        if self.mapper.scans:
+            self.mapper.refresh()
+            if self.save:
+                save_layout(self.mapper.layout, self.save / f"map-{self.drone:08x}.npz")
+            self.commander.forget_the_map()
+        self.drone = drone
+
+    def think(self, now_s: float, behind: bool = False) -> Request | None:
         """What to ask the drone for now, if anything."""
         self._recall_in_time(now_s)
         started = time.perf_counter()
-        request = self.commander.step(now_s, self.status)
+        request = self.commander.step(now_s, self.status, behind)
         if request and self.requests:
             view = self.commander.scout.goal
             self.requests.write(json.dumps({
-                "time_s": round(self.status.time_s, 2), "id": request.id, "kind": request.kind.name.lower(), "goal": request.goal, "yaw": request.yaw,
+                "time_s": round(self.status.time_s, 2) if self.status else None, "id": request.id, "kind": request.kind.name.lower(), "goal": request.goal, "yaw": request.yaw,
                 "gain_m3": round(view.gain_m3, 1) if view and request.goal else None, "think_ms": round(1e3 * (time.perf_counter() - started), 1),
                 "outcome": self.commander.outcome}) + "\n")
             self.requests.flush()
@@ -96,67 +117,85 @@ class Station:
                                    "matched": round(aligner.matched, 3) if aligner else 0.0}) + "\n")
         self.log.flush()
 
-    def finish(self) -> None:
+    def finish(self, longest_silence_s: float = 0.0) -> None:
         self.mapper.refresh()
         if self.save:
             save_layout(self.mapper.layout, self.save / "map.npz")
             used = resource.getrusage(resource.RUSAGE_SELF)
             (self.save / "station_usage.json").write_text(json.dumps({
-                "seconds": round(time.monotonic() - self.started_s, 1), "cpu_s": round(used.ru_utime + used.ru_stime, 1),
-                "peak_mb": round(used.ru_maxrss / 1024), "scans": self.mapper.scans, "goals": self.commander.goals,
+                "seconds": round(clock() - self.started_s, 1), "cpu_s": round(used.ru_utime + used.ru_stime, 1),
+                "peak_mb": round(used.ru_maxrss / 1024), "scans": self.mapper.scans, "goals": self.commander.goals, "unreadable": self.unreadable,
+                "longest_silence_s": round(longest_silence_s, 1),
                 "outcome": self.commander.outcome}), encoding="utf-8")
 
 
-def _receive(connection: socket.socket, inbox: queue.Queue[Any], gone: threading.Event) -> None:
-    try:
-        for message in from_socket(connection):
-            inbox.put(message)
-    except (OSError, BrokenStream):
-        pass
-    gone.set()
+class Link:
+    """Moves packets between the network and the RadioEnd, on its own thread, so a slow map update never delays an answer."""
 
+    def __init__(self, host: str, port: int) -> None:
+        self.end, self.lock = RadioEnd(secrets.randbits(32) | 1), threading.Lock()
+        self.scans: queue.Queue[tuple[Any, int]] = queue.Queue()  # each with the number of the drone's start
+        self.address, self.found, self.stop = (host, port), False, threading.Event()
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
 
-def talk(station: Station, connection: socket.socket, stop: threading.Event) -> None:
-    """Until the drone is gone. Receiving has its own thread, so a slow map update never delays the reading."""
-    inbox: queue.Queue[Any] = queue.Queue()
-    gone = threading.Event()
-    threading.Thread(target=_receive, args=(connection, inbox, gone), daemon=True).start()
+    def status(self) -> Any:
+        with self.lock:
+            return self.end.status(clock())
 
-    def send(message: bytes) -> None:
+    def ask(self, request: Request) -> None:
+        with self.lock:
+            self.end.ask(request)
+
+    def close(self) -> None:
+        self.stop.set()
+        self.thread.join()
+        self.socket.close()
+
+    def _run(self) -> None:
+        while not self.stop.is_set():
+            ready, _, _ = select.select([self.socket], [], [], POLL_S)
+            now = clock()
+            with self.lock:
+                if ready:
+                    self._take_in(now)
+                packet = self.end.packet(now)
+            if packet:
+                self._send(packet)
+
+    def _send(self, packet: bytes) -> None:
+        """From the first one on, the socket takes packets from the drone only."""
         try:
-            if not gone.is_set():
-                connection.sendall(message)
+            if not self.found:
+                self.socket.connect(self.address)
+                self.found = True
+            self.socket.send(packet)
         except OSError:
-            gone.set()  # what has already arrived still counts
+            pass  # no network, or nobody there yet. The next one may get through
 
-    beat_s = thought_s = 0.0
-    while not stop.is_set() and not (gone.is_set() and inbox.empty()):
+    def _take_in(self, now: float) -> None:
         try:
-            station.take(inbox.get(timeout=0.05))
+            packet = self.socket.recv(LARGEST)
+        except OSError:
+            return
+        for scan in self.end.receive(packet, now):
+            self.scans.put((scan, self.end.drone))
+
+
+def work(station: Station, link: Link, stop: threading.Event) -> None:
+    """Take in scans and decide, until told to stop. Then what has already arrived still goes on the map."""
+    thought_s = 0.0
+    while not (stop.is_set() and link.scans.empty()):
+        try:
+            station.take_scan(*link.scans.get(timeout=0.05))
         except queue.Empty:
             pass
-        now = time.monotonic()
-        if now - beat_s >= HEARTBEAT_S:
-            beat_s = now
-            send(HEARTBEAT)
-        if now - thought_s >= THINK_S and inbox.qsize() < 5 and not gone.is_set():  # first catch up, then decide
-            thought_s = now
-            if request := station.think(now):
-                send(pack(request))
-
-
-def listen(station: Station, host: str, port: int, stop: threading.Event) -> None:
-    """Stay connected to the drone, or keep trying."""
-    while not stop.is_set():
-        try:
-            with socket.create_connection((host, port), timeout=2.0) as connection:
-                connection.settimeout(3.0)
-                talk(station, connection, stop)
-                connection.shutdown(socket.SHUT_RDWR)
-        except (OSError, BrokenStream):
-            pass
-        station.status = None  # whatever it said last may no longer be true
-        stop.wait(0.5)
+        now = clock()
+        if now - thought_s >= THINK_S and not stop.is_set():
+            thought_s, station.status = now, link.status()
+            if request := station.think(now, behind=link.scans.qsize() >= BEHIND):
+                link.ask(request)
 
 
 def main() -> None:
@@ -176,8 +215,10 @@ def main() -> None:
 
     signal.signal(signal.SIGTERM, quit_)
     signal.signal(signal.SIGINT, quit_)
-    listen(station, host, int(port), stop)
-    station.finish()
+    link = Link(host, int(port))
+    work(station, link, stop)
+    link.close()
+    station.finish(link.end.longest_silence_s)
 
 
 if __name__ == "__main__":

@@ -11,7 +11,7 @@
   python buzz.py scout --world 7  let the station explore a building, until the drone has to come home
   python buzz.py test unit        C++ and Python unit tests, in parallel
   python buzz.py test maps        map all buildings with made-up scans and drift, without the simulator
-  python buzz.py test fast        144 whole missions with a simplified drone, without the simulator
+  python buzz.py test fast        168 whole missions with a simplified drone, without the simulator
   python buzz.py test sim         simulated flight tests
   python buzz.py bench            camera rendering speed, CPU and GPU
   python buzz.py ci               what the pre-commit hook runs
@@ -26,13 +26,14 @@ import subprocess
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from datetime import datetime
 
-from runner.flying import TEST_GROUPS, Flight, fly, fly_all
+from runner.flying import EVERYWHERE, TEST_GROUPS, Flight, Radio, fly, fly_all
 from runner.host import GPU_ARGS, ROOT, RUNS, WORLDS, child_env, compose, generate_worlds, has_gpu, run, world_name
 
-FAULTS = ["none", "recall", "link", "battery", "vision", "blocked"]  # of eval/missions.py
-AT_ONCE = 2  # test flights side by side. A third one makes vision late on a 16-thread PC, which looks like lost tracking
+FAULTS = ["none", "recall", "link", "dropout", "battery", "vision", "blocked"]  # of eval/missions.py
+AT_ONCE = 2  # test flights side by side at full speed. A third one makes vision late on a 16-thread PC, which looks like lost tracking
 
 
 def build(quiet: bool = False) -> int:
@@ -136,7 +137,7 @@ def test_maps(drift: float) -> int:
     return 1 if bad else 0
 
 
-def test_fast(seeds: list[int], faults: list[str], repeat: int) -> int:
+def test_fast(seeds: list[int], faults: list[str], repeat: int, radio: Radio) -> int:
     """Fast tier: whole missions with the real pilot and the real station on a simplified drone, several at a time."""
     started, folder = time.time(), RUNS / f"{datetime.now():%Y%m%d-%H%M%S}-missions"
     for seed in seeds:
@@ -144,7 +145,7 @@ def test_fast(seeds: list[int], faults: list[str], repeat: int) -> int:
     folder.mkdir(parents=True)
     jobs = max(2, (os.cpu_count() or 4) // 2)
     result = run(["docker", "run", "--rm", "--network", "none", "-e", "OPENBLAS_NUM_THREADS=1", "-v", f"{ROOT}:/buzz:ro", "-v", f"{folder}:/run_out", "buzz/fast", "-m", "eval.missions",
-                  "--seeds", *map(str, seeds), "--faults", *faults, "--repeat", str(repeat), "--jobs", str(jobs), "--save", "/run_out"], timeout=7200)
+                  "--seeds", *map(str, seeds), "--faults", *faults, "--repeat", str(repeat), *radio.args(), "--jobs", str(jobs), "--save", "/run_out"], timeout=7200)
     if result.returncode != 0:
         print(f"FAIL  {result.stderr[-1500:]}")
         return 1
@@ -155,20 +156,24 @@ def test_fast(seeds: list[int], faults: list[str], repeat: int) -> int:
     return 0 if verdict["passed"] else 1
 
 
-def test_sim(group: str) -> int:
-    """Hover and failure tests, and ten trips to a goal in ten different buildings."""
-    return fly_all([flight for name, flights in TEST_GROUPS.items() if group in ("all", name) for flight in flights], AT_ONCE)
+def test_sim(group: str, only: list[str], pace: float) -> int:
+    """Hover and failure tests, ten trips to a goal in ten different buildings, and exploring with everything that can go wrong."""
+    chosen = [flight for name, flights in TEST_GROUPS.items() if group in ("all", name) for flight in flights if not only or flight.name in only]
+    if missing := set(only) - {flight.name for flight in chosen}:
+        print(f"no such test flight: {', '.join(sorted(missing))}")
+        return 2
+    return fly_all([replace(flight, pace=pace) for flight in chosen], round(AT_ONCE / pace))
 
 
-def go(seeds: list[int], level: int, record: bool, truth: bool, at_once: int) -> int:
+def go(seeds: list[int], level: int, record: bool, truth: bool, at_once: int, pace: float) -> int:
     """Trips to a goal and back, one per building."""
-    return fly_all([Flight(f"go-{seed:02d}" + (f"-up{level}" if level else ""), cameras=True, world=seed, go=True, level=level, record=record, truth=truth, alone=at_once == 1)
+    return fly_all([Flight(f"go-{seed:02d}" + (f"-up{level}" if level else ""), cameras=True, world=seed, go=True, radio=EVERYWHERE, level=level, record=record, truth=truth, alone=at_once == 1, pace=pace)
                     for seed in seeds], at_once)
 
 
-def scout(seeds: list[int], recall_after_s: float | None, at_once: int) -> int:
+def scout(seeds: list[int], recall_after_s: float | None, at_once: int, radio: Radio, pace: float) -> int:
     """Explore, one flight per building."""
-    return fly_all([Flight(f"scout-{seed:02d}", cameras=True, world=seed, scout=True, recall_after_s=recall_after_s, alone=at_once == 1) for seed in seeds], at_once)
+    return fly_all([Flight(f"scout-{seed:02d}", cameras=True, world=seed, scout=True, recall_after_s=recall_after_s, alone=at_once == 1, radio=radio, pace=pace) for seed in seeds], at_once)
 
 
 def sim(fly_mission: bool, cameras: bool, world: int | None) -> int:
@@ -186,6 +191,10 @@ def sim(fly_mission: bool, cameras: bool, world: int | None) -> int:
         subprocess.run(compose("buzz", "down", "-t", "2", gpu=gpu), cwd=ROOT, env=env)
 
 
+def _radio(args: argparse.Namespace) -> Radio:
+    return Radio(args.radio_kbit, args.radio_delay_ms, args.radio_loss)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -201,10 +210,14 @@ def main() -> int:
     test_args = commands.add_parser("test")
     test_args.add_argument("suite", choices=["unit", "maps", "fast", "sim"])
     test_args.add_argument("group", nargs="?", default="all", choices=["all", *TEST_GROUPS], help="only one group of flight tests")
+    test_args.add_argument("--flight", nargs="+", default=[], metavar="NAME", help="for sim: only these flights, such as go-04")
     test_args.add_argument("--drift", type=float, default=1.0, help="for maps: percent of the distance flown")
     test_args.add_argument("--world", type=int, metavar="SEED", nargs="+", default=list(range(24)), help="for fast: which buildings")
     test_args.add_argument("--fault", nargs="+", default=FAULTS, choices=FAULTS, help="for fast: what goes wrong")
     test_args.add_argument("--repeat", type=int, default=1, help="for fast: so many times, with other sensor errors every time")
+    test_args.add_argument("--radio-kbit", type=float, default=1000.0, help="for fast: what the radio carries per second")
+    test_args.add_argument("--radio-delay-ms", type=float, default=20.0, help="for fast: how long a packet takes at least")
+    test_args.add_argument("--radio-loss", type=float, default=0.0, help="for fast: share of transmissions lost to interference, on top of what the walls do")
     go_args = commands.add_parser("go")
     go_args.add_argument("--world", type=int, metavar="SEED", nargs="+", default=[0])
     go_args.add_argument("--level", type=int, default=0, help="storey of the goal, 0 is the ground floor")
@@ -212,9 +225,14 @@ def main() -> int:
     go_args.add_argument("--record", action="store_true", help="keep the camera and IMU data for tuning visual odometry")
     go_args.add_argument("--at-once", type=int, default=1, help="flights side by side. Each needs about 4 free processor threads")
     scout_args = commands.add_parser("scout")
+    scout_args.add_argument("--radio-kbit", type=float, default=1000.0, help="what the radio carries per second")
+    scout_args.add_argument("--radio-delay-ms", type=float, default=20.0, help="how long a packet takes at least")
+    scout_args.add_argument("--radio-loss", type=float, default=0.0, help="share of transmissions lost to interference, on top of what the walls do")
     scout_args.add_argument("--world", type=int, metavar="SEED", nargs="+", default=[0])
     scout_args.add_argument("--recall-after", type=float, metavar="SECONDS", help="call the drone back this long after its first goal")
     scout_args.add_argument("--at-once", type=int, default=1, help="flights side by side. Each needs about 4 free processor threads")
+    for flights in (test_args, go_args, scout_args):
+        flights.add_argument("--pace", type=float, default=1.0, help="simulated seconds per second. 0.5 leaves every program twice the time, for a busy computer")
     bench_args = commands.add_parser("bench")
     bench_args.add_argument("modes", nargs="*", default=["cpu", "gpu-egl"], help="cpu, gpu-egl, gpu-glx or probe")
     bench_args.add_argument("--seconds", type=float, default=10.0)
@@ -228,12 +246,12 @@ def main() -> int:
         return worlds(args.first, args.count, args.check)
     if args.command == "test":
         if args.suite == "fast":
-            return test_fast(args.world, args.fault, args.repeat)
-        return test_unit() if args.suite == "unit" else test_maps(args.drift) if args.suite == "maps" else test_sim(args.group)
+            return test_fast(args.world, args.fault, args.repeat, _radio(args))
+        return test_unit() if args.suite == "unit" else test_maps(args.drift) if args.suite == "maps" else test_sim(args.group, args.flight, args.pace)
     if args.command == "go":
-        return go(args.world, args.level, args.record, args.truth, args.at_once)
+        return go(args.world, args.level, args.record, args.truth, args.at_once, args.pace)
     if args.command == "scout":
-        return scout(args.world, args.recall_after, args.at_once)
+        return scout(args.world, args.recall_after, args.at_once, _radio(args), args.pace)
     if args.command == "bench":
         return bench(args.modes, args.seconds)
     return build(quiet=True) or test_unit()

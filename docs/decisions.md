@@ -246,7 +246,7 @@ that changed. With that the station needs no ROS at all. The only thing it share
 
 ## D40. The drone sends pictures, not maps
 A depth picture is sent when the drone has moved 30 cm, turned 15 degrees, or waited 2 s, at most five times a second.
-It is shrunk to 56x43 pixels of one byte (2 cm steps), 2.4 kB in all. A trip of 20 m takes 60 to 90 of them. Of the pixels
+It is shrunk to 56x43 pixels of one byte (2 cm steps), 2.4 kB in all, and packed to about 1 kB since M5 (D60). A trip of 20 m takes 60 to 90 of them. Of the pixels
 that are merged, the nearer side of an edge counts, because an average would invent a surface in between.
 
 The link runs in a process of its own and keeps every scan of the flight, so a station that connects late gets them all.
@@ -568,3 +568,95 @@ So for now it makes no difference, and the setting stays. **If the real sensor w
 **The limit for goals was changed after this flight.** A fixed 0.30 m was chosen for goals about 10 m away. This one was 19 m away, and the
 error was 1.6% of the way, within the 2% drift target. Goals are now judged like landings: 0.30 m, or 2% of the way flown there if that is more.
 Three more flights of the same trip were 0.14, 0.20 and 0.27 m off, which would have passed the old limit too.
+
+## D59. How far the simulated radio reaches
+`sim/link` weakens the signal with the distance and with everything on the straight line between station and drone:
+
+- **Distance:** 40 dB in the first metre and an exponent of 3, as [Kang and Seo](https://arxiv.org/pdf/2009.11794) measured indoors at 2.45 GHz.
+- **Walls:** from their thickness, with the constants of ITU-R P.2040-2. For 25 cm of concrete that gives 18 dB, and Kang and Seo measured 17.8.
+- **Fading:** 4 dB up and down while the drone moves, because reflections add up differently every few centimetres.
+- **The radio itself:** 18 dBm, half of the packets lost at -92 dBm, 1 Mbit/s. Typical for a small slow 2.4 GHz radio. **These are assumptions**, to be replaced by those of the real one.
+
+What it leaves out: the way around a corner through open doors. A real radio will sometimes reach further than this one. Interference is left out too, and makes it worse.
+
+The station stands where the drone took off, 1.3 m above the ground. In 24 buildings (fast tier) it heard nothing for 16% of the time while exploring, for up to 23 s at a stretch.
+
+Rate, delay and extra loss can be set. With 100 kbit/s, 0.3 s delay and 30% of the transmissions lost on top of the walls, 47 of 48 missions came home, and all 48 maps were complete.
+RECALL then took 0.4 s in half of the cases and 4.8 s at worst. With the normal radio it was 0.1 s, and 8.0 s for a drone that was behind walls at that moment.
+
+**One rule changed after a failure.** The map had to be complete after every mission. In one of 168 the drone could not get past the rubble, had to land behind it, and 37 scans never
+arrived. No software can send through a wall that the radio does not get through, so the map now has to be complete whenever the drone comes home. That it did not come home still counts as a failure of its own.
+
+## D60. UDP, and the drone remembers what has arrived
+Until M4 the link was a TCP connection. TCP repeats lost data in order, so after a gap a RECALL would have to wait behind everything sent before it, and a connection
+that is cut has to notice that first. Now every message is a packet of its own. The drone keeps all scans and sends those again that the station has not confirmed.
+
+Pictures became smaller for this: the difference to the pixel on the left, packed with zlib, is 1.0 kB on average instead of 2.4 and 1.4 at most, so a scan fits into one packet.
+An exploring flight needs about 21 kbit/s in both directions together, and up to 78 for 5 s while it catches up after a gap.
+
+**How fast the drone sends** follows from what it measures. It waits the usual round trip plus 0.3 s before it repeats a scan (as in RFC 6298). When round trips get longer, packets are queueing in the radio,
+and it sends fewer at a time, because the status would have to wait in the same queue. A lost packet alone hardly slows it down: behind walls that is normal. At first it repeated after a fixed 0.5 s. On a radio
+with 64 kbit/s that sent every scan more than twice, and 30 s after a gap it was still 30 scans behind.
+
+**Restarts:** both ends choose a random number when they start. Without that, a station that restarted in flight would have waited for scan 0 for ever, and one that kept running would have taken the first scans
+of the next flight for ones it already had.
+
+Ready-made transports such as QUIC or reliable DDS were not tried. They deliver streams or topics, and would not know that only the newest status counts and that a
+new request makes the old one worthless. Our two ends are 150 lines of C++ and 130 lines of Python without sockets or clocks, so they are tested without waiting.
+
+## D61. The operator's RECALL goes first
+Every packet to the drone carries the newest request, and there is only ever one. RECALL therefore overtakes everything by design, also a RESUME that is still on the air: the station sends
+RECALL even if the drone is already coming home for another reason.
+
+Inside the station RECALL does not wait for the map either. At first it did: with more than 5 scans waiting, nothing was decided at all, and after a gap that would have taken 2 to 3 s.
+The fast tier now fails a mission if the drone does not turn back within 9 s of a RECALL.
+
+A drone that cannot hear the RECALL has been without a station for a while and comes home by itself after 8 s. So the worst case is 8 s.
+
+## D62. Somebody else reads the code before a milestone ends
+Before M5 was committed, a reviewer that had not written the code read all of it, and found four serious mistakes that 240 tests had not shown: RECALL waiting for the map, a map that is lost when
+either end restarts, a drone that stopped sending 10 s after landing, and a slow radio choked by repetitions. The tests missed them because the fast tier skipped just those parts: it asked the mission logic
+directly, switched the radio back on after landing and gave it 60 s. Now the drone's own rule for the end of a flight is used in both tiers, a failed link only works again once the
+drone has landed, and then the map has to be complete.
+
+## D63. Flight tests on a computer that does other work too
+On 24 December other programs used 6 to 16 of the 16 threads for hours. Half an hour of the suite gave 13 void attempts, and flights failed that had nothing wrong with them. So:
+
+- **`--pace 0.5` simulates at half speed.** Every program gets twice the time for each simulated second. The simulator, the radio, both ends of the link, the station's clock and all time limits slow down
+  together, so waiting times keep their meaning. Vision still has to be as fast as on a real drone: its real time per picture is held against the budget.
+- **A further flight** starts only when all others are in the air, because before that nobody sees what they need, and only while 8 threads are idle (4 at half speed), measured over 10 s. It was 6 over 3 s.
+  This also holds for repeated flights, which used to start again beside one that was just taking off.
+- **The processor budget** now compares with an idle computer. The same hover used 0.53 cores on a quiet evening and 1.12 on this night. A small fixed piece of work is timed five times a second during every flight, and
+  the processor time is divided by how much longer it took than in the best flight ever on this computer. The limit for that figure is 0.65 cores. With little else running, our own simulator alone makes the
+  work take 1.55 times as long, so that is about the same as the old limit of 1.0 measured cores. The measured figure is still printed, and went up to 1.5 on this day. The correction is not perfect: the busier the
+  computer, the higher the corrected figure still is. How much the real module needs can only be measured on it.
+- **Late pictures** make every flight void, also the only one in the air, because other programs hold vision up as well. Vision that is always slow still fails: by its usual time per picture, compared with an idle
+  computer (limit 130 ms, 35 to 95 in 28 flights), and because void three times is a failure.
+- **Flights to a goal** use a radio that walls do not weaken. With walls, go-04 heard nothing for 8 s and came home before it reached its goal. That is what it should do, but it says nothing about
+  flying to a goal. The same goes for the test that explores two storeys. All other exploring flights keep the real radio.
+- **What the radio does to exploring:** the station chooses the goals, so the drone explores only as far as the radio reaches. In building 17 the signal upstairs sinks to -110 to -137 dBm, and below about -95 nothing gets through. With the real radio the drone lost
+  the link five times, came back into reach each time and carried on, and then went home with 62% battery left and 49% of the building seen. That is safe, but short. Exploring on without a radio would need the
+  planner on the drone.
+
+## D64. When PX4 stands still, it loses its way, but only in the simulator
+PX4's bridge to Gazebo stamps every motion sample with the time it arrives, not the time it was measured (`GZBridge::imuCallback`). If another program holds PX4 up, the samples that have piled up all get nearly the same time, and
+PX4 adds up turns and accelerations wrongly. A real motion sensor is read with its own clock.
+
+Tried on purpose, with trips through building 0 at half speed: with PX4 stopped for 50 ms of simulated time every second, the heading was 5.3 degrees off at worst instead of 0.8, and the drift 2.7% instead of 0.6 to 1.6%. With 150 ms it
+could not take off. PX4 then writes `Accel #0 fail: TIMEOUT`. Ten of the 362 flights recorded so far have that line, and some of the drift blamed on vision was probably this.
+
+So a flight is void if PX4 says so, or if every program on the computer stood still for more than 40 ms of simulated time. Patching the bridge would mean compiling PX4 ourselves. We use the published image.
+
+## D65. A test has to be able to fail
+Another reader went through the test rules before the commit and found that some of them could not fail:
+
+- The test for dropouts passed if the drone just went home. In the fast tier that is what 19 of 24 did: after 20 s without a radio they were home before it came back. A dropout now lasts 13 to 14 s, and the drone has to turn round
+  again and carry on.
+- A crash of the vision program was written down as `-0.000` and never noticed.
+
+## D66. What the last test flights of M5 showed
+On a quiet computer, 21 of the 25 flights passed at the first try and none was void. The other four passed when repeated, two of them after their set-up was corrected (D63, D65). Not solved:
+
+- **The map can be shifted.** In go-04 and go-10-up1 only 85% and 88% of the walls were within 15 cm, instead of 90%: the drone had drifted by 15 to 20 cm along a wall before it saw anything to line up with. The rooms had the
+  right shape. The same flights gave 91 to 100% in the 15 other tries since M3. The limit stays as it is. Correcting old scans as well, once the drone is back at a place it knows, would remove this.
+- **It flies too close to some things:** 1.1 cm from the edge of a floor slab on the way upstairs, and 1.9 cm from a pane of glass. Nothing was touched. Its position may be off by more than that.

@@ -23,13 +23,17 @@ from sim.worldgen.metadata import load_scene
 from station.mapping.layout import load_layout
 
 Config = dict[str, Any]
-MAX_ONBOARD_CORES, MAX_ONBOARD_MB, MAX_REACTION_MS = 1.0, 1024, 50  # docs/budgets.md
+MAX_ONBOARD_CORES, MAX_ONBOARD_MB, MAX_REACTION_MS = 0.65, 1024, 50  # docs/budgets.md. Cores: as on a computer that does nothing else, not even simulate
+MAX_VISION_MS = 130     # per picture, also as on an idle computer. In 28 flights it was 35 to 95
 MAX_STATION_CORES, MAX_STATION_MB, MAX_UPDATE_MS = 4.0, 6144, 500
 RESERVE = 0.20          # of the battery, never to be used
-MAX_SLOWDOWN = 3.0      # slower than this, the computer cannot run the simulator and the drone in time
+LONGEST_FLIGHT_S = 900.0
+LINK_PATIENCE_S = 8.0       # after so long without the station the drone comes home
+MAX_SLOWDOWN = 3.5      # slower than this, the computer cannot run the simulator and the drone in time
 SLOWDOWN_SAMPLES = 25   # 5 s of sim/sensors/load_probe.py
+STILL_MS = 40.0         # of simulated time in which every program stood still. After that, PX4 has added up its motion wrongly, see D64
 FAIR_PART = 0.3         # of a storey's reachable floor. Less can be seen from the stairs
-LATE_MS, MAX_LATE = 300, 0.02  # pictures worked out later than this hardly help the autopilot, and it may be this share of them
+LATE_MS, MAX_LATE = 300, 0.02  # of simulated time: pictures worked out later than this hardly help the autopilot, and it may be this share of them
 
 
 def plan(config: Config, meta: Path | None) -> dict[str, Any]:
@@ -106,6 +110,14 @@ def fault_missing(config: Config, fault: dict[str, Any] | None, charge: list[tup
     return []
 
 
+def dropout_failures(config: Config, events: list[dict[str, Any]]) -> list[str]:
+    """After a radio link that was only gone for a while, the drone has to turn round again and carry on."""
+    if config.get("link_lost_after_s") is None or config.get("link_lost_for_s", math.inf) >= LONGEST_FLIGHT_S:
+        return []
+    causes = [e["home_cause"] for e in events]
+    return [] if ("link_lost", "none") in zip(causes, causes[1:]) else ["did not carry on after the dropout"]
+
+
 def judge_scout(config: Config, folder: Path, meta: Path) -> tuple[list[str], list[str]]:
     """Exploring: home again for the right reason and with the battery reserve untouched. Returns report lines and failures."""
     scene = load_scene(meta)
@@ -118,7 +130,7 @@ def judge_scout(config: Config, folder: Path, meta: Path) -> tuple[list[str], li
         timed = [(float(row["time_s"]), float(row["charge"])) for row in csv.DictReader(lines) if row["charge"]]
     charge = [c for _, c in timed]
     fault = json.loads((folder / "faults.jsonl").read_text(encoding="utf-8")) if (folder / "faults.jsonl").exists() else None
-    failures = [*result.failures, *scout_failures(events, charge, config["home_cause"]), *fault_missing(config, fault, timed, turned["time_s"] if turned else math.inf)]
+    failures = [*result.failures, *dropout_failures(config, events), *scout_failures(events, charge, config["home_cause"]), *fault_missing(config, fault, timed, turned["time_s"] if turned else math.inf)]
     nearest = f"closest {result.closest_m} m to a {result.closest_to}" if result.closest_to else "never close to anything"
     lines_ = [f"home because of {cause}, {result.drift.travelled_m} m in {result.flight_s} s, {100 * min(charge):.0f}% battery left, {nearest}, "
               f"drift {result.drift.max_m} m ({result.drift.percent}%), landed {result.landed_from_start_m} m from the start"]
@@ -145,40 +157,52 @@ def reaction_ms(track: Path) -> float:
     return sum(worst)
 
 
-def late_pictures(track: Path) -> float:
-    """The share of the flight in which vision was too late to be of use. The pictures take 60 to 90 ms on a quiet computer."""
+def _vision_ms(track: Path) -> list[float]:
+    """How old each position from vision was, in simulated milliseconds."""
     try:
         with track.open(encoding="utf-8") as lines:
-            late = [float(row["vision_ms"]) > LATE_MS for row in csv.DictReader(lines) if None not in row.values() and float(row["vision_ms"]) > 0]
+            return [float(row["vision_ms"]) for row in csv.DictReader(lines) if None not in row.values() and float(row["vision_ms"]) > 0]
     except (OSError, ValueError, KeyError):
-        return 0.0
-    return sum(late) / len(late) if late else 0.0
+        return []
 
 
-def judge_budget(folder: Path, alone: bool) -> tuple[str, list[str]]:
+def late_pictures(track: Path) -> float:
+    """The share of the flight in which vision was too late to be of use. The pictures take 60 to 90 ms on a quiet computer."""
+    ages = _vision_ms(track)
+    return sum(age > LATE_MS for age in ages) / len(ages) if ages else 0.0
+
+
+def judge_budget(folder: Path, config: Config) -> tuple[str, list[str]]:
     """What the onboard software cost, and which limits it broke.
 
-    A second flight on the same computer makes the same work take up to half again as much processor time, because
-    they share caches and cores. So processor time and latency only count for flights that had the computer alone.
+    Whatever else runs on the computer makes the same work take up to twice as much processor time, because they share caches and cores.
+    So processor time and latency only count for flights that had the simulator alone, and both are divided by how much longer a small fixed
+    piece of work took meanwhile than on an idle computer. Processor time is per simulated second, of which there are pace in a second.
+    Single pictures that come late are not counted here: they make the flight void, see overload.
     """
+    alone, pace = config.get("alone", False), config.get("pace", 1.0)
     try:
         usage = json.loads((folder / "onboard_usage.json").read_text(encoding="utf-8"))
         reaction = reaction_ms(folder / "track.csv")
     except (OSError, ValueError, KeyError, IndexError):
         return "no CPU and memory figures were saved", ["budget unknown"]
-    report = (f"onboard used {usage['cores']:.2f} cores (vision {usage['vision_cores']:.2f}) and {usage['peak_mb']:.0f} MB, "
-              f"depth picture to command {reaction:.0f} ms{'' if alone else ', next to another flight'}")
+    work, ages = _load(folder, "work_ms"), sorted(_vision_ms(folder / "track.csv"))
+    slower = max(1.0, sum(work) / len(work) / _idle_ms(work, config)) if work else 1.0
+    used, vision_ms = usage["cores"] / pace, ages[len(ages) // 2] / pace / slower if ages else 0.0
+    cores = used / slower
+    report = (f"onboard used {used:.2f} cores (vision {usage['vision_cores'] / pace:.2f}), {cores:.2f} on an idle computer, and {usage['peak_mb']:.0f} MB, "
+              f"depth picture to command {reaction:.0f} ms{'' if alone else ', next to another flight'}{'' if pace == 1.0 else f', simulated at {pace} times real speed'}")
     failures = []
     if usage["vision_cores"] < 0:
         failures.append("the vision program crashed")
     if usage["peak_mb"] > MAX_ONBOARD_MB:
         failures.append(f"over the onboard budget of {MAX_ONBOARD_MB} MB")
-    if alone and usage["cores"] > MAX_ONBOARD_CORES:
-        failures.append(f"over the onboard budget of {MAX_ONBOARD_CORES} core")
+    if alone and cores > MAX_ONBOARD_CORES:
+        failures.append(f"over the onboard budget of {MAX_ONBOARD_CORES} cores")
     if alone and reaction > MAX_REACTION_MS:
         failures.append(f"over the onboard budget of {MAX_REACTION_MS} ms from depth picture to command")
-    if alone and late_pictures(folder / "track.csv") > MAX_LATE:
-        failures.append(f"vision took longer than {LATE_MS} ms in {100 * late_pictures(folder / 'track.csv'):.0f}% of the flight")
+    if alone and vision_ms > MAX_VISION_MS:
+        failures.append(f"vision takes {vision_ms:.0f} ms per picture")
     return report, failures
 
 
@@ -206,27 +230,69 @@ def judge_station(folder: Path, meta: Path) -> tuple[list[str], list[str]]:
     return lines, failures
 
 
-def slowdown(folder: Path) -> float | None:
-    """How many times slower the computer was in its worst 5 s than at its best during this flight. None if unknown."""
+def judge_radio(folder: Path, config: Config) -> tuple[list[str], list[str]]:
+    """What the radio did, and whether the station ended up with the map it would have drawn without dropouts. Returns report lines and failures."""
     try:
-        work = [float(line) for line in (folder / "load.csv").read_text(encoding="utf-8").splitlines()[1:-1]]
-    except (OSError, ValueError):
-        return None
+        with (folder / "radio.csv").open(encoding="utf-8") as lines:
+            rows = [{k: float(v) for k, v in row.items()} for row in csv.DictReader(lines) if None not in row.values()]
+        same = json.loads((folder / "same_map.json").read_text(encoding="utf-8"))
+        silence = json.loads((folder / "station_usage.json").read_text(encoding="utf-8"))["longest_silence_s"]
+        first, last = rows[0], rows[-1]
+    except (OSError, ValueError, KeyError, IndexError) as error:
+        return [], [f"no record of the radio ({type(error).__name__})"]
+    offered, arrived, size = (sum(last[f"{way}_{what}"] for way in ("up", "down")) for what in ("offered", "arrived", "bytes"))
+    report = (f"radio: {100 * (1 - arrived / max(offered, 1)):.0f}% of the packets lost, {size * 8 / 1000 / max(last['time_s'] - first['time_s'], 1):.0f} kbit/s, "
+              f"longest silence {silence} s, {same['arrived']} of {same['scans']} scans on the map")
+    failures = []
+    if same["arrived"] != same["scans"] or same["cells_different"]:
+        failures.append(f"{same['cells_different']} cells of the map are not as they would be without dropouts")
+    cut, cut_for_s = config.get("link_lost_with_fault") or config.get("link_lost_after_s") is not None, config.get("link_lost_for_s", math.inf)
+    if cut and silence < (cut_for_s - 1 if cut_for_s < LONGEST_FLIGHT_S else LINK_PATIENCE_S):
+        failures.append("the radio did not drop out as planned, so this proves nothing")
+    return [report], failures
+
+
+def _load(folder: Path, column: str) -> list[float]:
+    """What sim/sensors/load_probe.py noted while the drone was in the air. Before and after, the computer is busy with other things. Empty if unknown."""
+    try:
+        events = [json.loads(line) for line in (folder / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+        first, last = next(e["time_s"] for e in events if e["phase"] == "climbing"), events[-1]["time_s"]
+        with (folder / "load.csv").open(encoding="utf-8") as lines:
+            return [float(row[column]) for row in csv.DictReader(lines) if None not in row.values() and first <= float(row["time_s"]) <= last]
+    except (OSError, ValueError, KeyError, StopIteration):
+        return []
+
+
+def _idle_ms(work: list[float], config: Config) -> float:
+    """How long that small piece of work takes with nothing else to do. The runner remembers the best flight ever, because a computer can be busy for a whole one."""
+    here = sorted(work)[len(work) // 100]
+    return min(here, config.get("idle_ms") or here)
+
+
+def slowdown(folder: Path, config: Config) -> float | None:
+    """How many times slower than idle the computer was in the worst 5 s of this flight. None if unknown."""
+    work = _load(folder, "work_ms")
     if len(work) < SLOWDOWN_SAMPLES:
         return None
     windows = [sum(work[i:i + SLOWDOWN_SAMPLES]) / SLOWDOWN_SAMPLES for i in range(len(work) - SLOWDOWN_SAMPLES + 1)]
-    return max(windows) / min(work)
+    return max(windows) / _idle_ms(work, config)
 
 
 def overload(folder: Path, config: Config, slower: float | None) -> str:
     """How the computer was too busy to stand in for a simulator and a drone, or empty if it was not.
 
-    The real drone has a processor to itself. In the simulator it shares one with everything else on the computer. Pictures that are late
-    although the drone had the computer to itself are the drone's own fault, and judge_budget fails that flight.
+    The real drone has a processor to itself. In the simulator it shares one with everything else on the computer. Vision that is always too slow
+    does not get through as void: judge_budget looks at the usual time, and a flight that is void every time has failed.
     """
-    if slower is not None and slower > MAX_SLOWDOWN:
+    pace = config.get("pace", 1.0)
+    still_ms = max(_load(folder, "still_ms"), default=0.0) * pace
+    if (folder / "sim.log").exists() and "fail:  TIMEOUT" in (folder / "sim.log").read_text(encoding="utf-8", errors="replace"):
+        return "the simulated motion sensor reached PX4 too late"
+    if still_ms > STILL_MS:
+        return f"every program stood still for {still_ms:.0f} ms of the flight"
+    if slower is not None and slower * pace > MAX_SLOWDOWN:
         return f"{slower:.1f} times slower than idle"
-    late = late_pictures(folder / "track.csv") if config["cameras"] and not config.get("alone") else 0.0
+    late = late_pictures(folder / "track.csv") if config["cameras"] else 0.0
     return f"{100 * late:.0f}% of the pictures were worked out too late" if late > MAX_LATE else ""
 
 
@@ -241,15 +307,15 @@ def judge_flight(folder: Path, meta: Path | None) -> dict[str, Any]:
     except (OSError, IndexError, ValueError, KeyError) as error:
         failures, headline = ["no usable logs"], f"no usable logs ({type(error).__name__}: {error})"
     lines = [headline, *more, *(f for f in failures if f != "no usable logs")]
-    slower = slowdown(folder)
+    slower = slowdown(folder, config)
     if config["cameras"]:
-        report, over = judge_budget(folder, alone=config.get("alone", False))
+        report, over = judge_budget(folder, config)
         failures += over
         lines += [f"{report}, computer up to {slower:.1f} times slower than idle" if slower else report, *over]
         if meta and (config["go"] or config.get("scout")):
-            told, wrong = judge_station(folder, meta)
-            failures += wrong
-            lines += [*told, *wrong]
+            for told, wrong in (judge_station(folder, meta), judge_radio(folder, config)):
+                failures += wrong
+                lines += [*told, *wrong]
     return {"passed": not failures, "lines": lines, "overloaded": overload(folder, config, slower)}
 
 

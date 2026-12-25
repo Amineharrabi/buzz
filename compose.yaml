@@ -1,5 +1,5 @@
 # Three isolated ROS domains keep the layers honest: 10 onboard, 20 station, 30 ground truth.
-# Only the link simulator (M5) will ever join 10 and 20.
+# The radio between drone and station is not ROS at all: UDP packets as in interfaces/link.proto, through the relay.
 name: buzz
 services:
   sim:
@@ -11,6 +11,7 @@ services:
       BUZZ_AIRFRAME: ${BUZZ_AIRFRAME:-buzz_100}
       BUZZ_CAMERAS: ${BUZZ_CAMERAS:-1}
       BUZZ_STEP_S: ${BUZZ_STEP_S:-0.004}
+      BUZZ_PACE: ${BUZZ_PACE:-1}     # simulated seconds per second. Below 1 on a busy computer
       BUZZ_WORLD: ${BUZZ_WORLD:-}   # a folder name in sim/worlds, empty for the test room
       BUZZ_RUN_DIR: ${BUZZ_RECORD:+/run_out}
     volumes:
@@ -42,26 +43,38 @@ services:
     build: {context: ., dockerfile: docker/onboard/Dockerfile, target: onboard}
     network_mode: service:sim   # PX4, the sensors and the onboard computer share a board on the real drone too
     ipc: service:sim
-    environment: {ROS_DOMAIN_ID: "10"}
+    environment: {ROS_DOMAIN_ID: "10", BUZZ_PACE: "${BUZZ_PACE:-1}"}
     volumes:
       - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
     init: true
-    cpus: 2.0                   # for bursts only: tests fail if the average exceeds 1 core, see docs/budgets.md
+    cpus: 2.0                   # for bursts only: on average it has to stay far below, see docs/budgets.md
     cpu_shares: 4096
     mem_limit: 1g
     depends_on: [sim]
-  station:                      # its own computer: reaches the drone only over the network
+  relay:                        # part of the simulator: the radio. Everything between station and drone goes through it
+    image: buzz/sim
+    command: python3 -m sim.link.relay --drone sim:5600 --run /run_out --pace ${BUZZ_PACE:-1} ${BUZZ_WORLD:+--world sim/worlds/${BUZZ_WORLD}} ${BUZZ_RADIO_ARGS:-}
+    entrypoint: []
+    working_dir: /buzz
+    volumes:
+      - .:/buzz:ro
+      - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
+    init: true
+    cpu_shares: 4096
+    mem_limit: 256m
+    depends_on: [sim]
+  station:                      # its own computer: reaches the drone only over the radio
     image: buzz/station
     build: {context: ., dockerfile: docker/station/Dockerfile, target: station}
-    command: -m station.serve --drone sim:5600 --save /run_out ${BUZZ_STATION_ARGS:-}
-    environment: {OPENBLAS_NUM_THREADS: "1"}
+    command: -m station.serve --drone relay:5600 --save /run_out ${BUZZ_STATION_ARGS:-}
+    environment: {OPENBLAS_NUM_THREADS: "1", BUZZ_PACE: "${BUZZ_PACE:-1}"}
     volumes:
       - .:/buzz:ro
       - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
     init: true
     cpus: 4.0
     mem_limit: 6g
-    depends_on: [sim]
+    depends_on: [relay]
   fast:                         # the fast tier: no PX4, no Gazebo, many missions at once
     image: buzz/fast
     build: {context: ., dockerfile: docker/station/Dockerfile, target: fast}

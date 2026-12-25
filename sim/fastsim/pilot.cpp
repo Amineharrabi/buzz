@@ -11,6 +11,7 @@
 
 #include "buzz/depth_rays.hpp"
 #include "buzz/navigator.hpp"
+#include "buzz/outbox.hpp"
 #include "buzz/scan_picker.hpp"
 
 namespace py = pybind11;
@@ -233,6 +234,19 @@ PYBIND11_MODULE(buzz_fast, m) {
       .def("add", &Boxes::add, py::arg("centre"), py::arg("half"))
       .def("ranges", &Boxes::ranges, py::arg("origin"), py::arg("rays"), py::arg("most"), py::arg("glass_angle"))
       .def("distance", &Boxes::distance, py::arg("point"));
+  py::class_<buzz::Outbox>(m, "Outbox")
+      .def(py::init([](std::uint32_t own_start) { return buzz::Outbox(own_start); }), py::arg("own_start"))
+      .def("add_scan", [](buzz::Outbox& o, const py::bytes& packet) { o.add_scan(packet); }, py::arg("packet"))
+      .def("set_status", [](buzz::Outbox& o, const py::bytes& packet) { o.set_status(packet); }, py::arg("packet"))
+      .def("on_have", [](buzz::Outbox& o, double t, std::uint32_t next, std::uint64_t beyond, std::uint32_t station, std::uint32_t drone) {
+        return o.on_have(t, {next, beyond, station, drone});
+      }, py::arg("time_s"), py::arg("next"), py::arg("beyond"), py::arg("station"), py::arg("drone"))
+      .def("next_packet", [](buzz::Outbox& o, double t) -> std::optional<py::bytes> {
+        const std::string* packet = o.next_packet(t);
+        return packet == nullptr ? std::nullopt : std::optional<py::bytes>(py::bytes(*packet));
+      }, py::arg("time_s"))
+      .def_property_readonly("goodbye_s", &buzz::Outbox::goodbye_s)
+      .def_property_readonly("missing", &buzz::Outbox::missing);
   py::class_<Pilot>(m, "Pilot")
       .def(py::init<int, int, double, double, double>(), py::arg("width"), py::arg("height"), py::arg("hfov"), py::arg("range"), py::arg("steps_per_s"))
       .def("see", &Pilot::see, py::arg("time_s"), py::arg("depth"), py::arg("position"), py::arg("yaw"), py::arg("share"), py::arg("trust"))

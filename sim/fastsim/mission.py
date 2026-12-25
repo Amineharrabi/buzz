@@ -1,7 +1,7 @@
 """One whole mission in the fast tier: launch, scout, come home, with something going wrong on the way if wanted.
 
-The pilot is the drone's own C++ code and the station its own Python code. Replaced are the flight controller, visual
-odometry, the cameras and the radio. So this tests decisions, not control or perception.
+The pilot is the drone's own C++ code and the station its own Python code, and so are both ends of the radio link. Replaced are the
+flight controller, visual odometry and the cameras. So this tests decisions, not control or perception.
 """
 
 from __future__ import annotations
@@ -11,30 +11,34 @@ import time
 from dataclasses import asdict, dataclass, field
 from typing import Any
 
+import link_pb2
 import numpy as np
 from buzz_fast import Boxes, Pilot
 
 from sim.airframes.spec import Airframe
+from sim.fastsim.airwaves import Airwaves, pack
 from sim.fastsim.drone import LOST, FastDrone
+from sim.link.channel import ChannelConfig
 from sim.sensors.battery import Battery
 from sim.sensors.corruption import DepthModel, corrupt_ranges
 from sim.worldgen.scene import Scene, rotation
 from sim.worldgen.rubble import RubbleFinder
 from station.commander import Commander, Kind, Request
+from station.link import to_scan
 from station.mapping.mapper import Mapper
-from station.mapping.scan import Camera, Scan, pixel_rays
+from station.mapping.scan import Camera, pixel_rays
 
 STEP_S = 0.05
 SEE_EVERY = 3              # steps
 STATION_EVERY = 2
-HEARTBEAT_S = 0.5
+STATUS_S = 0.5
 BATTERY_S = 0.5
 TOUCH_APART_S = 2.0        # contacts closer together count as one
 LIMIT_S = 600.0            # more than the battery can last
 FLOOR_REACH_M = 3.5        # of the sensors that look down
 DARK_REACH_M = 2.0         # of the flow sensor with only its own light
 WIDTH, HEIGHT = 112, 86    # of the depth picture, as in the full simulator
-FAULTS = ("", "recall", "link", "battery", "vision", "blocked")
+FAULTS = ("", "recall", "link", "dropout", "battery", "vision", "blocked")
 
 
 @dataclass(frozen=True)
@@ -45,6 +49,11 @@ class Plan:
     after_m: float = 12.0        # once the drone has flown this far
     charge: float = 1.0          # at the start
     charge_after: float = 0.45   # when the battery fails
+    dropout_s: float = 13.0      # it turns back after 8. Longer, and it is home before it can carry on
+    radio: bool = True           # with walls in its way. Otherwise it reaches everywhere
+    kbit: float = 1000.0         # what the radio carries per second
+    delay_s: float = 0.02        # how long a packet takes at least
+    loss: float = 0.0            # share of transmissions lost to interference
     noise_seed: int = 0
 
 
@@ -66,12 +75,21 @@ class Outcome:
     seen_storeys: list[float] = field(default_factory=list)  # the same for each storey
     goals: int = 0
     fault_s: float = -1.0
-    rejoined_s: float = -1.0
+    called_back: bool = False    # the radio came back after a dropout, and found the drone on its way home because of that
+    carried_on: bool = False     # and it turned round again
     drift_m: float = 0.0         # of its position, at the end
     jumps: int = 0               # of its position, when vision came back
     placed_off_m: float = 0.0    # the same after correcting it on its own map
     wall_s: float = 0.0
     think_ms: float = 0.0        # slowest decision of the station
+    silent_s: float = 0.0        # the station heard nothing, all gaps together
+    longest_s: float = 0.0       # and the longest gap
+    recall_s: float = -1.0       # from the operator's RECALL until the drone heard it
+    obeyed_s: float = -1.0       # and until it was on its way home, whatever for
+    scans: int = 0
+    scans_missing: int = 0       # on the map, in the end
+    cells_different: int = 0     # from the map without any trouble on the radio. Only worked out after a dropout
+    kbit_s: float = 0.0          # both ways together, on average in flight
     notes: list[str] = field(default_factory=list)
 
     @property
@@ -80,25 +98,6 @@ class Outcome:
 
     def as_dict(self) -> dict[str, Any]:
         return {**asdict(self), "returned": self.returned}
-
-
-@dataclass(frozen=True)
-class _Position:
-    x: float
-    y: float
-    z: float
-
-
-@dataclass(frozen=True)
-class _Status:
-    phase: str
-    goal_result: str
-    home_cause: str
-    request_id: int
-    accepted: bool
-    seconds_left: float
-    way_home_m: float
-    position: _Position
 
 
 class Mission:
@@ -122,7 +121,11 @@ class Mission:
         pixels = pixel_rays(self.camera)
         self.length = np.linalg.norm(pixels, axis=1)
         self.rays = pixels / self.length[:, None]
-        self.link_up, self.request_id, self.accepted, self.beat_s = True, 0, False, -1.0
+        self.air = Airwaves.around(scene, np.random.default_rng([scene.seed, plan.noise_seed, 1]),
+                                   ChannelConfig(plan.kbit * 1000, plan.delay_s, loss=plan.loss), everywhere=not plan.radio)
+        self.request_id, self.accepted = 0, False
+        self.told, self.told_s = "", -math.inf  # the drone's last status
+        self.recalled_s: float | None = None
         self.trail: list[np.ndarray] = []
         self.rubble = RubbleFinder(scene) if plan.fault == "blocked" else None
         self.touched_s = -math.inf
@@ -140,11 +143,13 @@ class Mission:
             if step % STATION_EVERY == 0:
                 self._station(now)
             self._fly(now)
+            self._radio(now)
             if step % SEE_EVERY == 0:
                 self._see(now)
             if self.pilot.phase in ("done", "aborted") or self.battery.charge <= 0.0:
                 break
         self._judge(now)
+        self._catch_up(now)
         self.out.wall_s = round(time.perf_counter() - started, 1)
         return self.out
 
@@ -208,24 +213,48 @@ class Mission:
         depth = corrupt_ranges(self.scene, eye, look, true, model, self.rng) / self.length
         flying = self.pilot.flying and self.pilot.phase not in ("arming", "done")
         scan = self.pilot.see(now, depth.astype(np.float32).reshape(HEIGHT, WIDTH), tuple(d.believed), d.believed_yaw, flying, d.trust)
-        if scan and self.link_up:
+        if scan:
             half = d.believed_yaw / 2
-            self.commander.take(Scan(scan[0], now, tuple(d.believed), (math.cos(half), 0.0, 0.0, math.sin(half)),
-                                           np.frombuffer(scan[1], dtype=np.uint8).reshape(HEIGHT // 2, WIDTH // 2), *scan[2:]))
+            message = link_pb2.Scan(seq=scan[0], time_s=now, packed=pack(np.frombuffer(scan[1], dtype=np.uint8).reshape(HEIGHT // 2, WIDTH // 2)), drift_m=scan[2])
+            message.position.x, message.position.y, message.position.z = d.believed.tolist()
+            message.attitude.w, message.attitude.z = math.cos(half), math.sin(half)
+            message.own_map.x, message.own_map.y, message.own_map.z = scan[3]
+            self.air.take(message)
+
+    def _radio(self, now: float) -> None:
+        if self.recalled_s is not None and self.out.obeyed_s < 0 and self.pilot.home_cause != "none":
+            self.out.obeyed_s = round(now - self.recalled_s, 2)
+        self._tell(now)
+        for scan in self.air.exchange(now, self.drone.position, self._hear):
+            self.commander.take(to_scan(scan, self.commander.mapper.camera))
+
+    def _tell(self, now: float) -> None:
+        """The drone's status, at once if something changed, as in link_node.cpp."""
+        p, b = self.pilot, self.drone.believed
+        news = f"{p.phase} {p.goal_result} {p.home_cause} {self.request_id}"
+        if news == self.told and now - self.told_s < STATUS_S:
+            return
+        self.told, self.told_s = news, now
+        status = link_pb2.Status(time_s=now, phase=p.phase, goal_result=p.goal_result, home_cause=p.home_cause, request_id=self.request_id,
+                                 accepted=self.accepted, seconds_left=p.seconds_left, way_home_m=p.way_home_m)
+        status.position.x, status.position.y, status.position.z = b.tolist()
+        self.air.tell(status)
+
+    def _hear(self, request: Request | None) -> None:
+        """What pilot_node.cpp does with every packet from the station."""
+        self.pilot.hear_station(self.now)
+        if request is None or request.id <= self.request_id:
+            return
+        if request.kind is Kind.GO_HOME and self.recalled_s is not None and self.out.recall_s < 0:
+            self.out.recall_s = round(self.now - self.recalled_s, 2)
+        self._carry_out(request)
 
     def _station(self, now: float) -> None:
-        if not self.link_up:
-            return
-        if now - self.beat_s >= HEARTBEAT_S:
-            self.beat_s = now
-            self.pilot.hear_station(now)
-        p, b = self.pilot, self.drone.believed
-        status = _Status(p.phase, p.goal_result, p.home_cause, self.request_id, self.accepted, p.seconds_left, p.way_home_m, _Position(*b.tolist()))
         started = time.perf_counter()
-        request = self.commander.step(now, status)
+        request = self.commander.step(now, self.air.end.status(now))
         self.think_s = max(self.think_s, time.perf_counter() - started)
         if request:
-            self._carry_out(request)
+            self.air.end.ask(request)
 
     def _carry_out(self, request: Request) -> None:
         p, kind = self.pilot, request.kind
@@ -236,6 +265,20 @@ class Mission:
             self.accepted = {Kind.LAUNCH: p.launch, Kind.GO_HOME: p.go_home, Kind.LAND: p.land, Kind.RESUME: p.resume}[kind]()
         self.request_id = request.id
 
+    def _catch_up(self, now: float) -> None:
+        """The drone is on the ground and keeps offering what the station does not have yet, as link_node.cpp does.
+
+        A dropout goes on until it is over. A link that failed for good works again once the operator has the drone in their hands.
+        """
+        until = now + self.air.outbox.goodbye_s
+        while self.air.missing and now < until:
+            now += STEP_S
+            if self.plan.fault == "link" or now > self.out.fault_s + self.plan.dropout_s:
+                self.air.cut = False
+            self._radio(now)
+        self.out.scans, self.out.scans_missing = len(self.air.taken), self.air.missing
+        self.commander.mapper.refresh()
+
     def placed_off(self) -> float:
         """How far the drone is from where it thinks it is on its own map."""
         d = self.drone
@@ -243,21 +286,29 @@ class Mission:
 
     def _go_wrong(self, now: float) -> None:
         plan = self.plan
+        if plan.fault == "dropout" and self.out.fault_s >= 0 and now > self.out.fault_s + plan.dropout_s:
+            self.out.called_back |= self.air.cut and self.pilot.flying and self.pilot.home_cause == "link_lost"
+            self.air.cut = False
+        self.out.carried_on |= self.out.called_back and self.pilot.home_cause == "none"
         if not plan.fault or self.out.fault_s >= 0 or self.drone.flown_m < plan.after_m or self.pilot.phase not in ("idle", "going"):
             return
         if plan.fault == "blocked" and not self._block_the_way():
             return
         self.out.fault_s = round(now, 1)
         if plan.fault == "recall":
-            self.commander.recall()
-        elif plan.fault == "link":
-            self.link_up = False
+            self._recall(now)
+        elif plan.fault in ("link", "dropout"):
+            self.air.cut = True
         elif plan.fault == "battery":
             self.battery.charge = min(self.battery.charge, plan.charge_after)
         elif plan.fault == "vision":
             self.drone.vision_dead, self.drone.trust = True, LOST
         elif plan.fault == "blocked":
-            self.commander.recall()
+            self._recall(now)
+
+    def _recall(self, now: float) -> None:
+        self.recalled_s = now
+        self.commander.recall()
 
     def _block_the_way(self) -> bool:
         """Drop rubble into a narrow place on the way back, if there is another way home. Then the drone is recalled."""
@@ -281,7 +332,10 @@ class Mission:
         out.jumps = d.jumps
         out.placed_off_m = round(self.placed_off(), 2)
         out.think_ms = round(1e3 * self.think_s, 1)
-        self.commander.mapper.refresh()
+        self.air.note(now)
+        air, counts = self.air, (self.air.relay.up.counts, self.air.relay.down.counts)
+        out.silent_s, out.longest_s = round(air.silent_s, 1), round(air.longest_s, 1)
+        out.kbit_s = round(sum(c.bytes_on_air for c in counts) * 8 / 1000 / now, 1)
 
     def _as_believed(self, place: np.ndarray) -> np.ndarray:
         c, s = math.cos(-self.scene.start_yaw), math.sin(-self.scene.start_yaw)

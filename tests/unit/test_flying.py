@@ -40,6 +40,9 @@ def test_wait_tells_the_reasons_apart(tmp_path: Path, monkeypatch: pytest.Monkey
     monkeypatch.setattr(flying.time, "sleep", lambda s: now.__setitem__(0, now[0] + s))
     path = tmp_path / "truth.csv"
     path.write_text("x")
-    assert _wait(lambda: True, Progress(path), 5) == "done"
-    assert _wait(lambda: False, Progress(path), 5) == "late"
-    assert _wait(lambda: False, Progress(path), 60) == "frozen"
+    assert _wait(lambda: True, Progress(path), 5, 1.0) == "done"
+    assert _wait(lambda: False, Progress(path), 5, 1.0) == "late"
+    assert _wait(lambda: False, Progress(path), 60, 1.0) == "frozen"
+    began = now[0]
+    assert _wait(lambda: False, Progress(tmp_path / "nothing"), 5, 0.5) == "late"
+    assert 10 <= now[0] - began < 11  # half as fast, it takes twice as long

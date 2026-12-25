@@ -30,7 +30,6 @@ case "$mode" in
     started=$(date +%s.%N) before=$(awk '/^usage_usec/ {print $2}' /sys/fs/cgroup/cpu.stat)
     code=0
     /ws/install/lib/buzz_onboard/pilot_node --ros-args "$@" || code=$?
-    kill -TERM "$link" 2>/dev/null && wait "$link" || true  # it sends what is left first
     # What the flight cost, for docs/budgets.md. A process that is gone by now has crashed.
     vision_ticks=0
     [ -z "$vision" ] || vision_ticks=$(awk '{print $14 + $15}' "/proc/$vision/stat" 2>/dev/null || echo -1)
@@ -39,7 +38,9 @@ case "$mode" in
       /^usage_usec/ {used = $2 - before} /^throttled_usec/ {throttled = $2}
       END {t = seconds - started
            printf "{\"seconds\": %.1f, \"cores\": %.3f, \"vision_cores\": %.3f, \"throttled_s\": %.2f, \"peak_mb\": %.0f}\n",
-                  t, used / 1e6 / t, ticks / hz / t, throttled / 1e6, peak / 1048576}' /sys/fs/cgroup/cpu.stat > /run_out/onboard_usage.json || true
+                  t, used / 1e6 / t, ticks < 0 ? -1 : ticks / hz / t, throttled / 1e6, peak / 1048576}' /sys/fs/cgroup/cpu.stat > /run_out/onboard_usage.json || true
+    # What the station does not have yet is still sent. That can take a while, and is not part of the flight.
+    kill -TERM "$link" 2>/dev/null && wait "$link" || true
     exit "$code" ;;
   replay) exec /opt/buzz_vio/bin/vio_replay "$@" ;;
   test) exec ctest --test-dir /ws/build/buzz_core --output-on-failure -j4 ;;

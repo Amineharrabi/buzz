@@ -83,12 +83,32 @@ def test_goes_from_goal_to_goal_and_home_when_nothing_is_left() -> None:
     assert request.kind is Kind.GO_HOME and commander.outcome == "explored"
 
 
-def test_an_unanswered_request_is_repeated_with_a_new_number() -> None:
+def test_an_unanswered_request_is_repeated_with_the_same_number() -> None:
     commander, drone = flying([view(2.0)])
     now, first = until_asked(commander, drone, 1.0)
     assert commander.step(now + 0.5, drone) is None
     again = commander.step(now + 2.0, drone)
-    assert again and again.kind is Kind.GO_TO and again.goal == first.goal and again.id > first.id
+    assert again == first  # or a drone whose answers take long would start again every time
+    assert commander.step(now + 2.1, drone) is None
+    drone.answer(first, "going")
+    assert commander.step(now + 2.2, drone) is None and commander.goals == 1
+
+
+def test_only_goals_wait_for_the_map() -> None:
+    commander, drone = flying([view(2.0)])
+    assert all(commander.step(1.0 + 0.1 * i, drone, behind=True) is None for i in range(50))
+    commander.recall()
+    request = commander.step(6.0, drone, behind=True)
+    assert request and request.kind is Kind.GO_HOME
+
+
+def test_after_a_gap_it_thinks_again_instead_of_repeating_an_old_goal() -> None:
+    commander, drone = flying([view(2.0)])
+    now, first = until_asked(commander, drone, 1.0)
+    assert commander.step(now + 3, None) is None
+    commander.scout.views = [view(-1.0)]  # type: ignore[attr-defined]
+    _, request = until_asked(commander, drone, now + 20)
+    assert request.goal == (-1.0, 0.0, 1.0) and request.id > first.id
 
 
 def test_recall_overrides_a_request_that_is_still_open() -> None:
@@ -148,3 +168,46 @@ def test_without_a_status_it_stays_quiet() -> None:
     assert commander.step(0.0, Drone()) is None  # nobody asked for anything yet
     commander.start_scouting()
     assert commander.step(0.0, None) is None
+
+
+def test_a_drone_that_cannot_be_heard_is_recalled_all_the_same() -> None:
+    commander, drone = flying([view(2.0)])
+    now, request = until_asked(commander, drone, 1.0)
+    drone.answer(request, "going")
+    commander.step(now + 0.1, drone)
+    commander.recall()
+    request = commander.step(now + 0.2, None)
+    assert request and request.kind is Kind.GO_HOME
+    assert all(commander.step(now + 0.1 * i, None) is None for i in range(3, 50))  # repeating it is the radio's task
+    drone.answer(request, "returning")
+    drone.home_cause = "asked"
+    assert commander.step(now + 6, drone) is None
+    assert commander.step(now + 9, None) is None  # it is on its way, so silence changes nothing
+
+
+def test_recall_also_overrides_the_request_to_carry_on() -> None:
+    commander, drone = flying([view(2.0)])
+    drone.phase, drone.home_cause = "returning", "link_lost"
+    now, request = until_asked(commander, drone, 1.0)
+    assert request.kind is Kind.RESUME
+    commander.recall()
+    recall = commander.step(now + 0.1, drone)
+    assert recall and recall.kind is Kind.GO_HOME and recall.id > request.id
+    drone.answer(recall, "returning")
+    assert all(commander.step(now + 0.1 * i, drone) is None for i in range(2, 50))
+
+
+def test_recall_right_after_launch() -> None:
+    commander, drone = Commander(Mapper(), FixedViews()), Drone(phase="wait_estimate")
+    commander.start_scouting()
+    launch = commander.step(0.0, drone)
+    assert launch and launch.kind is Kind.LAUNCH
+    commander.recall()
+    recall = commander.step(0.1, drone)  # takes the place of the launch, which may not have arrived yet
+    assert recall and recall.kind is Kind.GO_HOME and recall.id > launch.id
+    drone.answer(recall, "arming")       # but it had, and a drone that is not in the air yet cannot fly home
+    drone.accepted = False
+    assert commander.step(0.2, drone) is None
+    drone.phase = "climbing"
+    again = commander.step(0.3, drone)
+    assert again and again.kind is Kind.GO_HOME and again.id > recall.id

@@ -66,7 +66,7 @@ class Aim(Enum):
 
 @dataclass(frozen=True)
 class CommanderConfig:
-    answer_s: float = 1.5           # a request without an answer is sent again after this long
+    answer_s: float = 1.5           # a request without an answer is asked again after this long. The radio repeats it much more often
     rethink_s: float = 1.0          # look for a better goal this often while flying to one
     settle_s: float = 0.4           # after arriving, wait for the pictures of the new view
     turns: int = 3                  # with nothing worth flying to, turn on the spot so many times, once around. Still nothing: explored
@@ -82,6 +82,7 @@ class Commander:
     aim: Aim = Aim.NOTHING
     outcome: str = ""               # why scouting ended
     goals: int = 0
+    first_id: int = 0               # the drone ignores requests older than the newest it knows, also after the station was restarted
     _last_id: int = 0
     _waiting: Request | None = None
     _sent_s: float = -math.inf
@@ -91,13 +92,22 @@ class Commander:
     _turned: int = 0                # on the spot, since there was last something worth flying to
     _yaw: float = 0.0               # of the newest picture, on the map
     _resumes: int = 0
+    _coming: bool = False           # home, as the drone last said
+    _overrule: bool = False         # the operator has recalled the drone, and it has not been asked yet
+
+    def __post_init__(self) -> None:
+        self._last_id = self.first_id
 
     def start_scouting(self) -> None:
-        self.aim, self.outcome, self._turned = Aim.SCOUT, "", 0
+        self.aim, self.outcome, self._turned, self._resumes = Aim.SCOUT, "", 0, 0
+
+    def forget_the_map(self) -> None:
+        """The drone starts again from another place. What it was asked before means nothing there."""
+        self.mapper, self.scout, self._waiting, self._idle_since = Mapper(), Scout(), None, None
 
     def recall(self) -> None:
-        """Overrides everything else, including a request that has not been answered yet."""
-        self.aim, self.outcome, self._waiting = Aim.COME_HOME, self.outcome or "recalled", None
+        """Overrides everything else, including a request that is still on its way."""
+        self.aim, self.outcome, self._waiting, self._overrule = Aim.COME_HOME, self.outcome or "recalled", None, True
 
     def take(self, scan: Scan) -> int:
         """A new picture from the drone. Returns how many cells of the map changed."""
@@ -108,10 +118,18 @@ class Commander:
         self.scout.looked(self.mapper, (float(at[0]), float(at[1]), float(at[2])), self._yaw)
         return cells
 
-    def step(self, now_s: float, status: Status | None) -> Request | None:
-        """What to ask the drone for now, if anything."""
-        if self.aim is Aim.NOTHING or status is None:
+    def step(self, now_s: float, status: Status | None, behind: bool = False) -> Request | None:
+        """What to ask the drone for now, if anything. behind: many scans are not on the map yet, so it is too early to choose a goal.
+
+        Nothing else waits for the map, least of all RECALL.
+        """
+        if self.aim is Aim.NOTHING:
             return None
+        if status is None:  # the drone cannot be heard, but it may still hear us
+            if self._waiting and self._waiting.kind not in (Kind.GO_HOME, Kind.LAND):
+                self._waiting = None  # the radio has dropped it too. After the gap there may be a better goal
+            return self._come_home(now_s, True) if self.aim is Aim.COME_HOME and self._waiting is None else None
+        self._coming = status.home_cause != "none"
         self._last_id = max(self._last_id, status.request_id)  # after a restart, go on counting where the last station stopped
         if status.phase in OVER:
             self.outcome = self.outcome or (f"the drone came home: {status.home_cause}" if status.home_cause != "none" else "the drone landed")
@@ -122,10 +140,17 @@ class Commander:
                 return self._again(now_s)
             self._answered(self._waiting, status.accepted)
         if self.aim is Aim.COME_HOME:
-            return self._ask(now_s, Kind.GO_HOME) if status.phase in IN_FLIGHT and status.home_cause == "none" else None
-        return self._scout(now_s, status)
+            return self._come_home(now_s, status.phase in IN_FLIGHT)
+        return self._scout(now_s, status, behind)
 
-    def _scout(self, now_s: float, status: Status) -> Request | None:
+    def _come_home(self, now_s: float, flying: bool) -> Request | None:
+        """Asks even a drone that is on its way already, if the operator has just said so: an older request may still be on the air."""
+        if not self._overrule and (self._coming or not flying):
+            return None
+        self._overrule = False
+        return self._ask(now_s, Kind.GO_HOME)
+
+    def _scout(self, now_s: float, status: Status, behind: bool) -> Request | None:
         if status.phase == "wait_estimate":
             return self._ask(now_s, Kind.LAUNCH) if now_s - self._sent_s > self.config.answer_s else None
         if status.home_cause == "link_lost" and status.phase == "returning":
@@ -135,6 +160,8 @@ class Commander:
             return self._ask(now_s, Kind.RESUME)
         if status.home_cause != "none" or status.phase not in ("idle", "going"):
             self._idle_since = None
+            return None
+        if behind:
             return None
         if status.phase == "idle":
             return self._next_goal(now_s, status)
@@ -196,7 +223,8 @@ class Commander:
         assert self._waiting
         if now_s - self._sent_s < self.config.answer_s:
             return None
-        return self._ask(now_s, self._waiting.kind, self._waiting.goal, self._waiting.yaw)
+        self._sent_s = now_s  # with the same number: the answer to the first one may be on its way, and the drone must not start again
+        return self._waiting
 
     def _answered(self, request: Request, accepted: bool) -> None:
         self._waiting = None

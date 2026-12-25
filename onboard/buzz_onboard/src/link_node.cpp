@@ -3,7 +3,11 @@
 #include <fstream>
 #include <limits>
 #include <memory>
+#include <random>
 #include <string>
+#include <vector>
+
+#include <zlib.h>
 
 #include <buzz_msgs/msg/flight_status.hpp>
 #include <buzz_msgs/msg/pilot_request.hpp>
@@ -11,7 +15,7 @@
 #include <rclcpp/rclcpp.hpp>
 
 #include "link.pb.h"
-#include "link_server.hpp"
+#include "radio_port.hpp"
 
 namespace {
 
@@ -21,12 +25,33 @@ using ScanMsg = buzz_msgs::msg::Scan;
 
 constexpr double kStatusPeriodS = 0.5;
 
+// In a file every message is preceded by its length as 4 bytes, lowest first.
+std::string framed(const std::string& message) {
+  const auto n = static_cast<std::uint32_t>(message.size());
+  std::string out;
+  for (int shift = 0; shift < 32; shift += 8) out.push_back(static_cast<char>((n >> shift) & 0xFFU));
+  return out + message;
+}
+
+// Neighbouring pixels are alike, so the steps between them pack to about 0.9 kB: a picture then fits into one packet.
+std::string packed(const ScanMsg& msg) {
+  std::vector<std::uint8_t> steps(msg.depth.begin(), msg.depth.end());
+  for (std::size_t i = steps.size(); i-- > 1;) {
+    if (i % msg.width != 0) steps[i] = static_cast<std::uint8_t>(steps[i] - steps[i - 1]);
+  }
+  uLongf size = compressBound(steps.size());
+  std::string out(size, '\0');
+  if (compress2(reinterpret_cast<Bytef*>(out.data()), &size, steps.data(), steps.size(), Z_BEST_COMPRESSION) != Z_OK) return {};
+  out.resize(size);
+  return out;
+}
+
 class LinkNode : public rclcpp::Node {
  public:
   LinkNode()
       : Node("link"),
         request_pub_(create_publisher<PilotRequest>("/onboard/request", 5)),
-        server_(static_cast<std::uint16_t>(declare_parameter("port", 5600)), [this](const std::string& message) { on_station(message); }) {
+        radio_(static_cast<std::uint16_t>(declare_parameter("port", 5600)), start_, load_config(), [this](const std::string& packet) { return on_station(packet); }) {
     const auto record = declare_parameter<std::string>("record", "");
     if (!record.empty()) record_.open(record, std::ios::binary);
     scan_sub_ = create_subscription<ScanMsg>("/onboard/scan", rclcpp::QoS(50).reliable(), [this](ScanMsg::ConstSharedPtr msg) { on_scan(*msg); });
@@ -34,22 +59,29 @@ class LinkNode : public rclcpp::Node {
   }
 
  private:
-  void on_station(const std::string& message) {
+  buzz::OutboxConfig load_config() {
+    buzz::OutboxConfig c;
+    c.goodbye_s = declare_parameter("goodbye_s", c.goodbye_s);
+    return c;
+  }
+
+  // Every packet says that the station is there. A request comes again and again until the status answers it: the pilot knows its number.
+  std::optional<buzz_onboard::Heard> on_station(const std::string& packet) {
     buzz::link::ToDrone in;
-    if (!in.ParseFromString(message) || !in.has_request()) return;
+    if (!in.ParseFromString(packet) || !in.has_have()) return std::nullopt;
     const auto& request = in.request();
     PilotRequest msg;
     msg.id = request.id();
-    msg.kind = static_cast<std::uint8_t>(request.kind());
+    msg.kind = in.has_request() ? static_cast<std::uint8_t>(request.kind()) : PilotRequest::HEARTBEAT;
     msg.goal = {request.goal().x(), request.goal().y(), request.goal().z()};
     msg.yaw = request.has_yaw() ? static_cast<double>(request.yaw()) : std::numeric_limits<double>::quiet_NaN();
-    request_pub_->publish(msg);
+    const auto& have = in.have();
+    return buzz_onboard::Heard{{have.next(), have.beyond(), have.station(), have.drone()}, [this, msg] { request_pub_->publish(msg); }};
   }
 
   void on_scan(const ScanMsg& msg) {
     buzz::link::ToStation out;
     auto& scan = *out.mutable_scan();
-    scan.set_seq(msg.seq);
     scan.set_time_s(msg.time_s);
     scan.mutable_position()->set_x(static_cast<float>(msg.position[0]));
     scan.mutable_position()->set_y(static_cast<float>(msg.position[1]));
@@ -62,8 +94,12 @@ class LinkNode : public rclcpp::Node {
     scan.mutable_own_map()->set_x(static_cast<float>(msg.own_map[0]));
     scan.mutable_own_map()->set_y(static_cast<float>(msg.own_map[1]));
     scan.mutable_own_map()->set_z(static_cast<float>(msg.own_map[2]));
-    scan.set_depth(msg.depth.data(), msg.depth.size());
-    server_.add_scan(record(out));
+    scan.set_packed(packed(msg));
+    // Numbered here and not by the pilot: a number that is missing would stop the map for good.
+    radio_.add_scan([&](std::uint32_t number) {
+      scan.set_seq(number);
+      return record(out);
+    });
   }
 
   void on_status(const FlightStatus& msg) {
@@ -88,17 +124,19 @@ class LinkNode : public rclcpp::Node {
     status.set_charge(static_cast<float>(msg.charge));
     status.set_seconds_left(static_cast<float>(msg.seconds_left));
     status.set_way_home_m(static_cast<float>(msg.way_home_m));
-    server_.set_status(record(out));
+    radio_.set_status(record(out));
   }
 
-  std::string record(const buzz::link::ToStation& message) {
-    auto frame = buzz_onboard::framed(message.SerializeAsString());
-    if (record_.is_open()) record_ << frame << std::flush;
-    return frame;
+  std::string record(buzz::link::ToStation& message) {
+    message.set_drone(start_);
+    auto packet = message.SerializeAsString();
+    if (record_.is_open()) record_ << framed(packet) << std::flush;
+    return packet;
   }
 
+  const std::uint32_t start_{std::random_device{}() | 1U};  // see interfaces/link.proto. Never 0
   rclcpp::Publisher<PilotRequest>::SharedPtr request_pub_;
-  buzz_onboard::LinkServer server_;
+  buzz_onboard::RadioPort radio_;
   std::ofstream record_;
   std::string last_;
   double last_s_{-1.0};

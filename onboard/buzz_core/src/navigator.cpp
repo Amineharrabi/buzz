@@ -108,6 +108,7 @@ void Navigator::resume_goal() {
 
 bool Navigator::go_home() {
   if (!in_flight()) return false;
+  if (home_cause_ == HomeCause::kLinkLost) home_cause_ = HomeCause::kNone;  // or a station that carries on after a lost link would undo the recall
   head_home(HomeCause::kAsked, "");
   return true;
 }

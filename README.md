@@ -5,10 +5,12 @@ operator's chest, explores a building without GPS, maps it, and comes back by it
 
 Scouting, perception and navigation only. A heat marker on the map is the most the thermal camera does.
 
-**Status: M4, exploring and coming home.** The drone flies on its own stereo cameras and motion sensor, with no GPS and no
+**Status: M5, a radio that fails.** The drone flies on its own stereo cameras and motion sensor, with no GPS and no
 compass. The station turns its depth pictures into a floor plan per storey, takes the drift out, and sends it to where most is
 still unseen. The drone comes home by itself: when the building is explored, when the operator recalls it, when just enough
-battery is left, when the radio link or its vision fails, and also when the way it came is blocked.
+battery is left, when the radio link or its vision fails, and also when the way it came is blocked. Drone and station talk over
+a simulated radio that walls weaken. After a gap the drone sends what the station missed, and RECALL always goes first. The link is
+**not encrypted yet**: [security.md](docs/security.md) is a design.
 
 ## Requirements
 
@@ -33,11 +35,13 @@ python buzz.py go --world 7  # fly to a goal in building 7 and back, on the dron
 python buzz.py scout --world 8 # explore building 8 until the drone has to come home (5 to 8 minutes)
                              # add --recall-after 40 to call it back early
 python buzz.py test unit     # unit tests
-python buzz.py test fast     # 144 whole missions without the simulator: 24 buildings, 6 kinds of trouble (about 10 minutes)
+python buzz.py test fast     # 168 whole missions without the simulator: 24 buildings, 7 kinds of trouble (about 15 minutes)
                              # add --world 3 --fault blocked to fly only one
+                             # add --radio-kbit 100 --radio-delay-ms 300 --radio-loss 0.3 for a bad radio. scout knows these too
 python buzz.py test maps     # map all 24 buildings without the simulator, with 1% drift (about 2 minutes, the first time 6)
-python buzz.py test sim      # 24 simulated flights, two at a time except for the three that measure CPU (30 to 45 minutes)
-                             # add hover, fail, go, up or scout to fly only one group
+python buzz.py test sim      # 25 simulated flights, two at a time except for the three that measure CPU (30 to 45 minutes)
+                             # add hover, fail, go, up or scout to fly only one group, or --flight go-04 for a single one
+                             # add --pace 0.5 to simulate at half speed on a busy computer. go and scout know this too
 python buzz.py bench         # camera rendering speed
 ```
 
@@ -49,7 +53,7 @@ git config core.hooksPath .githooks
 
 Each flight leaves its settings, logs, true path and verdict in `eval/runs/<time>-<name>/`. `VOID` in the output means
 the simulator froze or the PC was too busy, and the flight was repeated. It says nothing about the drone. Close heavy
-programs if you see it often: two flights at a time need about eight free processor threads.
+programs if you see it often, or simulate at half speed with `--pace 0.5`. A flight needs about five processor threads, and a second one only starts next to it while eight are idle.
 
 ### Maps
 
@@ -69,6 +73,7 @@ docker run --rm -v .:/buzz:ro buzz/station -m eval.remap eval/runs/<run> eval/ru
 | Position | OKVIS2-X on rendered cameras | the truth plus drift, fitted to flights of the full tier |
 | Depth | rendered, then given sensor faults | ray-cast, then given the same sensor faults |
 | Pilot and station | the real code | the same real code |
+| Radio | the model in `sim/link`, between real network sockets | the same model, without sockets |
 | Good for | everything | decisions: exploring, battery, coming home |
 
 Results always say which tier they come from.
@@ -90,8 +95,8 @@ docker run --rm -v .:/buzz:ro -w /buzz --entrypoint python3 buzz/sim -m eval.vio
 | `station/` | Runs on the operator's computer: mapping, exploration, and later the phone server. Needs no ROS |
 | `ui/` | Phone web app (from M7) |
 | `interfaces/` | Messages between the layers |
-| `sim/` | Building generator, sensor faults, battery, drone model, truth recorder, benchmark, and the fast tier in `fastsim/` |
+| `sim/` | Building generator, sensor faults, battery, drone model, truth recorder, benchmark, the radio in `link/`, and the fast tier in `fastsim/` |
 | `eval/` | Judges flights using simulator truth |
 | `runner/` | Starts and watches test flights |
 | `config/` | Airframe specs, and the visual odometry settings generated from them |
-| `docs/` | [Decisions](docs/decisions.md), [airframe](docs/airframe.md), [worlds](docs/worlds.md), [interfaces](docs/interfaces.md), [budgets](docs/budgets.md), [machine](docs/machine.md) |
+| `docs/` | [Decisions](docs/decisions.md), [airframe](docs/airframe.md), [worlds](docs/worlds.md), [interfaces](docs/interfaces.md), [security](docs/security.md), [budgets](docs/budgets.md), [machine](docs/machine.md) |

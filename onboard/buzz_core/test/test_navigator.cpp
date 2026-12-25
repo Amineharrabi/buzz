@@ -518,6 +518,17 @@ TEST(Navigator, ComesHomeAloneWhenTheLinkIsLost) {
   EXPECT_LT(s.from_home(), 0.2);
 }
 
+TEST(Navigator, RecallCountsAlsoOnTheWayHomeAfterALostLink) {
+  Simulation s("launch; go 4.5 -3 0.4; hold 500; home");
+  s.station = true;
+  ASSERT_TRUE(s.until([&] { return s.nav.goal_result() == GoalResult::kReached; }, 60));
+  s.station = false;
+  ASSERT_TRUE(s.until([&] { return s.nav.home_cause() == HomeCause::kLinkLost; }, 20));
+  EXPECT_TRUE(s.nav.go_home());
+  EXPECT_EQ(s.nav.home_cause(), HomeCause::kAsked);  // so the station does not send it exploring again
+  EXPECT_EQ(s.nav.phase(), NavPhase::kReturning);
+}
+
 TEST(Navigator, WithoutAStationSilenceIsNormal) {
   Simulation s("launch; hold 30; land");
   ASSERT_TRUE(s.until([&] { return s.finished(); }, 60));

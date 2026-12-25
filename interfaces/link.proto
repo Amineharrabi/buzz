@@ -1,5 +1,5 @@
-// Everything that crosses the radio link between the drone and the station.
-// On a stream, every message is preceded by its length as 4 bytes, lowest first.
+// Everything that crosses the radio link between the drone and the station. Every message is one UDP packet and stands on its own.
+// In a file, every message is preceded by its length as 4 bytes, lowest first.
 // Units: metres, seconds, radians. Positions are in the drone's own frame, which starts at takeoff: x along the nose, z up.
 syntax = "proto3";
 package buzz.link;
@@ -18,6 +18,7 @@ message Scan {
   bytes depth = 5;
   float drift_m = 6;      // how far the position may have drifted since the previous scan, level and typically
   Vec3 own_map = 7;       // the same position on the drone's own map, which it corrects with what it sees
+  bytes packed = 8;       // instead of depth: each pixel minus the one to its left, then zlib. Fits in one packet
 }
 
 message Status {
@@ -44,7 +45,7 @@ message Request {
     GO_HOME = 2;
     LAND = 3;
     RESUME = 4;     // cancel the way home. Refused if the drone has a reason of its own, such as the battery
-    HEARTBEAT = 5;  // the station is there and has nothing to ask. Without any message for 8 s the drone comes home
+    HEARTBEAT = 5;  // the station is there and has nothing to ask
   }
   uint32 id = 1;    // counts up. The drone answers in Status, and ignores requests older than the newest one
   Kind kind = 2;
@@ -52,8 +53,18 @@ message Request {
   optional float yaw = 4;  // where to look at the goal
 }
 
+// Which scans the station already has. The drone sends the others again.
+message Have {
+  uint32 next = 1;     // every scan before this one
+  uint64 beyond = 2;   // and scan next + 1 + i for every bit i that is set
+  uint32 station = 3;  // a random number that the station chose when it started. A new one means that it has nothing any more
+  uint32 drone = 4;    // the drone's number, see ToStation, that this is about. 0 if the station has not heard the drone yet
+}
+
+// Any of these tells the drone that the station is there. Without one for 8 s it comes home.
 message ToDrone {
-  Request request = 1;
+  Request request = 1;  // repeated until the drone's status answers it
+  Have have = 2;
 }
 
 message ToStation {
@@ -61,4 +72,5 @@ message ToStation {
     Scan scan = 1;
     Status status = 2;
   }
+  uint32 drone = 3;  // a random number that the drone chose when it started. A new one means that the scans count from 0 again
 }

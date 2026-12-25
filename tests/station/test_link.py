@@ -1,4 +1,4 @@
-"""The station's end of the radio link: cutting the stream into messages, and coping with reconnects."""
+"""The station's end of the radio link on a real socket, and what its messages look like."""
 
 from __future__ import annotations
 
@@ -7,6 +7,10 @@ import json
 import socket
 import struct
 import threading
+import time
+import zlib
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import link_pb2
@@ -15,16 +19,16 @@ import pytest
 from scenes import CAMERA, scan_box
 
 from station.commander import Kind, Request
-from station.link import HEARTBEAT, BrokenStream, from_file, messages, pack, to_scan
+from station.link import BrokenStream, fill, from_file, messages, to_scan
 from station.mapping.layout import load_layout
-from station.serve import Station, listen
+from station.serve import Link, Station, work
 
 ROOM = ((-2.0, -2.0, 0.0), (2.0, 2.0, 2.6))
 
 
-def scan_message(seq: int) -> bytes:
+def scan_message(seq: int, drone: int = 0) -> bytes:
     scan = scan_box(seq, (0.0, 0.0, 1.0), 0.6 * seq, ROOM)
-    out = link_pb2.ToStation()
+    out = link_pb2.ToStation(drone=drone)
     out.scan.seq, out.scan.time_s, out.scan.depth = seq, scan.time_s, scan.depth.tobytes()
     out.scan.position.x, out.scan.position.y, out.scan.position.z = scan.position
     out.scan.attitude.w, out.scan.attitude.x, out.scan.attitude.y, out.scan.attitude.z = scan.attitude
@@ -58,63 +62,133 @@ def test_nonsense_is_refused() -> None:
         to_scan(small, CAMERA)
 
 
-def test_a_reconnect_neither_loses_nor_repeats_a_scan(tmp_path: Path) -> None:
-    """The drone offers all scans again to every new connection, as its LinkServer does."""
-    frames = [scan_message(i) for i in range(8)]
-    server = socket.create_server(("127.0.0.1", 0))
-    stop, station = threading.Event(), Station(tmp_path)
-    listener = threading.Thread(target=listen, args=(station, "127.0.0.1", server.getsockname()[1], stop))
-    listener.start()
-    first, _ = server.accept()
-    first.sendall(b"".join(frames[:5]) + frames[5][:100])  # the link breaks in the middle of a message
-    first.close()
-    second, _ = server.accept()
-    second.sendall(b"".join(frames))
-    second.close()
-    server.settimeout(10)
-    server.accept()[0].close()  # it asks for a third connection once it has read the second to its end
-    stop.set()
-    listener.join()
-    server.close()
-    station.finish()
+def test_a_packed_picture_is_the_same_picture() -> None:
+    scan = scan_box(1, (0.0, 0.0, 1.0), 0.6, ROOM)
+    steps = np.diff(scan.depth.astype(np.int16), axis=1, prepend=0).astype(np.uint8)
+    message = link_pb2.Scan(seq=1, packed=zlib.compress(steps.tobytes(), 9))
+    assert np.array_equal(to_scan(message, CAMERA).depth, scan.depth)
+    assert len(message.SerializeToString()) < 1400  # one packet
+
+
+@pytest.mark.parametrize("packed", [b"nonsense", zlib.compress(b"too short"), zlib.compress(bytes(10_000_000))])
+def test_a_broken_picture_is_skipped(packed: bytes) -> None:
+    with pytest.raises(BrokenStream):
+        to_scan(link_pb2.Scan(packed=packed), CAMERA)
+    station = Station()
+    station.take_scan(link_pb2.Scan(packed=packed))
+    assert station.unreadable == 1 and station.mapper.scans == 0
+
+
+def test_a_request_keeps_its_meaning_on_the_way() -> None:
+    def sent(request: Request) -> link_pb2.Request:
+        out = link_pb2.Request()
+        fill(out, request)
+        return link_pb2.Request.FromString(out.SerializeToString())
+
+    request = sent(Request(7, Kind.GO_TO, (1.0, -2.0, 0.5), 0.0))
+    assert (request.id, request.kind, request.goal.y, request.HasField("yaw")) == (7, link_pb2.Request.GO_TO, -2.0, True)
+    assert not sent(Request(8, Kind.GO_HOME)).HasField("yaw")
+    for kind in Kind:  # the names on both sides must match, or a RECALL becomes something else
+        assert sent(Request(1, kind)).kind == link_pb2.Request.Kind.Value(kind.name)
+
+
+class Drone:
+    """The drone's end on a real socket. Loses every third packet, in both directions."""
+
+    def __init__(self) -> None:
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.bind(("127.0.0.1", 0))
+        self.socket.settimeout(5.0)
+        self.station: tuple[str, int] | None = None
+        self.count = 0
+
+    def _lost(self) -> bool:
+        self.count += 1
+        return self.count % 3 == 0
+
+    def hear(self) -> link_pb2.ToDrone:
+        while True:
+            packet, self.station = self.socket.recvfrom(65535)
+            if not self._lost():
+                return link_pb2.ToDrone.FromString(packet)
+
+    def say(self, message: bytes) -> None:
+        if not self._lost():
+            self.socket.sendto(message[4:], self.station)
+
+
+@contextmanager
+def flying(folder: Path) -> Iterator[tuple[Station, Drone]]:
+    drone, stop, station = Drone(), threading.Event(), Station(folder)
+    link = Link("127.0.0.1", drone.socket.getsockname()[1])
+    worker = threading.Thread(target=work, args=(station, link, stop))
+    worker.start()
+    try:
+        yield station, drone
+    finally:
+        stop.set()
+        worker.join()
+        link.close()
+        station.finish()
+        drone.socket.close()
+
+
+def test_every_scan_arrives_once_although_packets_get_lost(tmp_path: Path) -> None:
+    with flying(tmp_path) as (_, drone):
+        have = drone.hear().have
+        while have.next < 8:
+            for seq in range(have.next, 8):
+                drone.say(scan_message(seq))
+            have = drone.hear().have
     assert [json.loads(line)["seq"] for line in (tmp_path / "station.jsonl").read_text().splitlines()] == list(range(8))
     assert len(load_layout(tmp_path / "map.npz").storeys) == 1
     assert json.loads((tmp_path / "station_usage.json").read_text())["scans"] == 8
 
 
-def test_a_request_keeps_its_meaning_on_the_way() -> None:
-    body = pack(Request(7, Kind.GO_TO, (1.0, -2.0, 0.5), 0.0))
-    assert struct.unpack("<I", body[:4])[0] == len(body) - 4
-    request = link_pb2.ToDrone.FromString(body[4:]).request
-    assert (request.id, request.kind, request.goal.y, request.HasField("yaw")) == (7, link_pb2.Request.GO_TO, -2.0, True)
-    assert not link_pb2.ToDrone.FromString(pack(Request(8, Kind.GO_HOME))[4:]).request.HasField("yaw")
-    assert len(HEARTBEAT) < 10
-    for kind in Kind:  # the names on both sides must match, or a RECALL becomes something else
-        assert link_pb2.ToDrone.FromString(pack(Request(1, kind))[4:]).request.kind == link_pb2.Request.Kind.Value(kind.name)
+def test_recall_does_not_wait_for_the_map(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    taken: list[int] = []
+
+    def slowly(self: Station, message: link_pb2.Scan, _drone: int = 0) -> None:
+        time.sleep(0.1)  # as long as a map update takes on a smaller computer
+        taken.append(message.seq)
+
+    monkeypatch.setattr(Station, "take_scan", slowly)
+    with flying(tmp_path) as (station, drone):
+        have = drone.hear().have
+        while have.next < 40:  # everything from a gap arrives at once
+            for seq in range(have.next, 40):
+                drone.say(scan_message(seq))
+            have = drone.hear().have
+        station.commander.recall()
+        started = time.monotonic()
+        while not drone.hear().HasField("request"):
+            pass
+        assert time.monotonic() - started < 1.0 and len(taken) < 30
+        for _ in range(2):
+            drone.say(status_message("returning", station.commander._last_id, "asked"))
 
 
-def test_the_station_is_heard_all_the_time_and_recalls_the_drone(tmp_path: Path) -> None:
-    server = socket.create_server(("127.0.0.1", 0))
-    stop, station = threading.Event(), Station(tmp_path)
-    listener = threading.Thread(target=listen, args=(station, "127.0.0.1", server.getsockname()[1], stop))
-    listener.start()
-    drone, _ = server.accept()
-    drone.settimeout(5.0)
-    drone.sendall(status_message("going"))
+def test_a_new_flight_gets_a_new_map(tmp_path: Path) -> None:
+    station = Station(tmp_path)
+    for drone, scans in ((7, 3), (8, 2)):
+        for seq in range(scans):
+            station.take_scan(link_pb2.ToStation.FromString(scan_message(seq, drone)[4:]).scan, drone)
+    station.finish()
+    assert station.mapper.scans == 2
+    assert sorted(p.name for p in tmp_path.glob("map*.npz")) == ["map-00000007.npz", "map.npz"]
 
-    def heard() -> link_pb2.Request:
-        size = struct.unpack("<I", drone.recv(4, socket.MSG_WAITALL))[0]
-        return link_pb2.ToDrone.FromString(drone.recv(size, socket.MSG_WAITALL)).request
 
-    assert [heard().kind for _ in range(3)] == [link_pb2.Request.HEARTBEAT] * 3
-    station.commander.recall()
-    while (request := heard()).kind == link_pb2.Request.HEARTBEAT:
-        pass
-    assert request.kind == link_pb2.Request.GO_HOME and request.id == 1
-    drone.sendall(status_message("returning", request.id, "asked"))
-    assert [heard().kind for _ in range(4)] == [link_pb2.Request.HEARTBEAT] * 4  # it does not repeat itself
-    stop.set()
-    listener.join()
-    drone.close()
-    server.close()
-    assert json.loads((tmp_path / "requests.jsonl").read_text().splitlines()[0])["kind"] == "go_home"
+def test_recall_is_repeated_until_the_drone_answers(tmp_path: Path) -> None:
+    with flying(tmp_path) as (station, drone):
+        assert not drone.hear().HasField("request")
+        station.commander.recall()  # before the drone has ever been heard
+        while not (heard := drone.hear()).HasField("request"):
+            pass
+        assert heard.request.kind == link_pb2.Request.GO_HOME
+        assert drone.hear().request.id == heard.request.id
+        for _ in range(2):  # one of them gets lost
+            drone.say(status_message("returning", heard.request.id, "asked"))
+        until = time.monotonic() + 0.4
+        while time.monotonic() < until:
+            drone.hear()  # may still be on its way
+        assert not any(drone.hear().HasField("request") for _ in range(3))

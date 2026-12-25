@@ -1,11 +1,11 @@
 # Compute budgets
 
-Limits are enforced on the containers in `compose.yaml`. They are measured on a desktop Ryzen 7 5700, so they are
+Memory limits are enforced on the containers in `compose.yaml`. The rest is measured on a desktop Ryzen 7 5700, so it is
 a proxy. The flight computer's cores are slower, and the real check needs a real module.
 
 | Layer | CPU | Memory | Latency |
 |---|---|---|---|
-| Onboard | 1.0 desktop core | 1 GB | 50 ms, depth image to avoidance command |
+| Onboard | 0.65 of an idle desktop core, which is about 1.0 while the simulator runs beside it (D63) | 1 GB | 50 ms, depth image to avoidance command. 130 ms per pair of pictures for vision, on an idle core |
 | Station | 4.0 desktop cores | 6 GB | 500 ms per map update |
 
 ## Measured
@@ -21,7 +21,11 @@ a proxy. The flight computer's cores are slower, and the real check needs a real
 | M4 | Onboard, hovering | 0.73 core | 320 MB | 0.51 of it is vision. Depth picture to command: 5 ms. The PC was up to 1.9 times slower than idle |
 | M4 | Onboard, exploring building 0 for 5 minutes | 0.95 core | 537 MB | 0.69 of it is vision. Depth picture to command: 11 ms. The PC was up to 2.1 times slower than idle. On a quieter evening the same flight used 0.64 core |
 | M4 | Station, exploring for 5 minutes | up to 0.36 core | 156 MB | Map update: up to 194 ms |
+| M5 | Onboard, hovering | 0.64 core, 0.48 on an idle computer | 385 MB | 0.44 of it is vision. Depth picture to command: 3 ms. The PC was quiet |
+| M5 | Onboard, trip through building 1 | 0.60 core, 0.44 on an idle computer | 488 MB | 0.40 of it is vision. Depth picture to command: 7 ms |
+| M5 | Onboard, exploring building 0 for 4 minutes | 0.68 core, 0.50 on an idle computer | 478 MB | 0.47 of it is vision. Depth picture to command: 7 ms |
+| M5 | Station, exploring for 4 minutes | 0.16 core | 147 MB | Map update: 81 ms. The radio carried 27 kbit/s both ways together |
 
-The onboard flights in this table had the simulator to themselves, but other programs on the PC used about 10 of its 16 threads. Flights that
+The onboard flights in this table had the simulator to themselves. Up to M4, other programs on the PC used about 10 of its 16 threads. "On an idle computer" is what the budget counts, see D63. Flights that
 share the PC with a second flight show up to 1.3 cores for the same work, so they are not held to the budget. The longest
 flights so far (33 to 45 m through building 4) needed the most memory, up to 587 MB.

@@ -7,12 +7,14 @@ import os
 import sys
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
-THREADS_PER_FLIGHT = 6.0  # simulator, cameras, drone and station together
-LOOK_S = 3.0
-SETTLE_S = 30.0           # a flight that has just started does not show yet what it needs
+# Simulator, cameras, drone and station together need 4 to 5. But two threads of the processor share one core, so with less than this to spare a
+# second flight slows the first one down until vision is late.
+THREADS_PER_FLIGHT = 8.0
+LOOK_S = 10.0             # other programs come and go within seconds
 
 
 def _busy_and_all() -> tuple[float, float]:
@@ -36,29 +38,40 @@ def idle_threads(seconds: float = LOOK_S) -> float:
 
 
 class Turns:
-    """Use it as a context around each flight. One flight may always go. Another one waits until there is room for it."""
+    """One flight may always go. Another one waits until all others are in the air, because only then they show what they need, and until there is room beside them."""
 
-    def __init__(self, idle: Callable[[], float] = idle_threads) -> None:
-        self.idle = idle
-        self.flying, self.started_s = 0, -SETTLE_S
+    def __init__(self, idle: Callable[[], float] = idle_threads, pace: float = 1.0) -> None:
+        self.idle, self.needed = idle, THREADS_PER_FLIGHT * pace  # half as fast, a flight needs half as much
+        self.flying = self.starting = 0  # the second are those of them that are not in the air yet
         self.changed = threading.Condition()
 
-    def __enter__(self) -> None:
+    @contextmanager
+    def turn(self) -> Iterator[Callable[[], None]]:
+        """Around every single attempt to fly. Call what it gives you as soon as the drone is in the air."""
         while not self._take(room=False):
-            if time.monotonic() - self.started_s >= SETTLE_S and self.idle() >= THREADS_PER_FLIGHT and self._take(room=True):
-                return
+            if self.starting == 0 and self.idle() >= self.needed and self._take(room=True):
+                break
             with self.changed:
                 self.changed.wait_for(lambda: self.flying == 0, timeout=5.0)
+        waiting = [True]
+
+        def aloft() -> None:
+            with self.changed:
+                self.starting -= waiting.pop() if waiting else 0
+                self.changed.notify_all()
+
+        try:
+            yield aloft
+        finally:
+            aloft()
+            with self.changed:
+                self.flying -= 1
+                self.changed.notify_all()
 
     def _take(self, room: bool) -> bool:
         with self.changed:
-            if self.flying and not (room and time.monotonic() - self.started_s >= SETTLE_S):
+            if self.flying and not (room and self.starting == 0):
                 return False
             self.flying += 1
-            self.started_s = time.monotonic()
+            self.starting += 1
             return True
-
-    def __exit__(self, *_: object) -> None:
-        with self.changed:
-            self.flying -= 1
-            self.changed.notify_all()

@@ -170,6 +170,7 @@ class PilotNode : public rclcpp::Node {
     const auto own = navigator_.fix().to_map(pose.position);
     msg.own_map = {own.x, own.y, own.z};
     msg.depth = scan->depth;
+    msg.width = static_cast<std::uint16_t>(buzz::ScanConfig{}.width);
     scan_pub_->publish(msg);
   }
 

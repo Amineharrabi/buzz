@@ -36,6 +36,7 @@ case "$mode" in
       worlds="$gen/worlds" world=empty_room
       python3 -m sim.worldgen.empty_room "$worlds" --step "$step"
     fi
+    sed -i "s|<real_time_factor>1.0<|<real_time_factor>${BUZZ_PACE:-1}<|" "$worlds/$world.sdf"
     python3 -m sim.airframes.generate "/buzz/config/airframes/$airframe.toml" \
       --models "$gen/models" --airframes "$gen/airframes" --imu-hz "$imu_hz"
     cp "$gen"/airframes/* /opt/px4-gazebo/etc/init.d-posix/airframes/
