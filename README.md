@@ -149,3 +149,8 @@ docker run --rm --gpus all --device /dev/dxg -v /usr/lib/wsl:/usr/lib/wsl:ro -e 
 
 [PX4](https://github.com/PX4/PX4-Autopilot), [Gazebo](https://gazebosim.org), [ROS 2](https://docs.ros.org), [OKVIS2-X](https://github.com/ethz-mrl/OKVIS2-X) for visual odometry,
 [OctoMap](https://github.com/OctoMap/octomap) and [AprilTag](https://github.com/AprilRobotics/apriltag). They are fetched when the images are built and are not part of this repository.
+
+## Licence
+
+[MIT](LICENSE). The marker codes in [sim/person/markers.py](sim/person/markers.py) come from the AprilTag library and stay under its BSD licence, which is in that file.
+The projects above have their own licences.

@@ -4,7 +4,7 @@
   <version>0.1.0</version>
   <description>Onboard logic with no ROS dependency</description>
   <maintainer email="noreply@example.com">Buzz</maintainer>
-  <license>Proprietary</license>
+  <license>MIT</license>
   <buildtool_depend>cmake</buildtool_depend>
   <test_depend>libgtest-dev</test_depend>
   <export><build_type>cmake</build_type></export>
