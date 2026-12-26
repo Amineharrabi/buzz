@@ -26,6 +26,7 @@ class RadioConfig:
     repeat_s: float = 0.15     # an unanswered request goes out this often
     confirm_s: float = 0.1     # confirm new scans at most this often
     heartbeat_s: float = 0.5   # and say something at least this often
+    operator_s: float = 0.2    # where the operator is, while the drone is on its way to them. Otherwise with every heartbeat
     silent_s: float = 2.0      # after hearing nothing for so long, the drone's last status may no longer be true
     most_early: int = 5000     # scans kept while an older one is missing. More than a whole flight
 
@@ -40,6 +41,8 @@ class RadioEnd:
         self.next = 0                    # every scan before this one has been handed out
         self.early: dict[int, Any] = {}  # scans that have overtaken an older one
         self.request: Request | None = None
+        self.operator: Any = None        # a link_pb2.Operator, or nothing while nobody knows where they are
+        self.urgent_operator = False     # the drone is on its way to them
         self.heard_s = self.sent_s = self.asked_s = -math.inf
         self.unconfirmed = False
         self.spoiled = 0                 # packets that made no sense
@@ -112,12 +115,15 @@ class RadioEnd:
         c, request = self.config, self._pending(now_s)
         ask = request is not None and now_s - self.asked_s >= c.repeat_s
         confirm = self.unconfirmed and now_s - self.sent_s >= c.confirm_s
-        if not (ask or confirm or now_s - self.sent_s >= c.heartbeat_s):
+        wait = c.operator_s if self.operator is not None and self.urgent_operator else c.heartbeat_s
+        if not (ask or confirm or now_s - self.sent_s >= wait):
             return None
         out = link_pb2.ToDrone()
         if request:
             fill(out.request, request)
             self.asked_s = now_s
+        if self.operator is not None:
+            out.operator.CopyFrom(self.operator)
         out.have.station, out.have.drone, out.have.next = self.own_start, self.drone, self.next
         out.have.beyond = sum(1 << (seq - self.next - 1) for seq in self.early if seq - self.next - 1 < 64)
         self.sent_s, self.unconfirmed = now_s, False

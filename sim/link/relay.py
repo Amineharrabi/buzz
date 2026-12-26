@@ -2,8 +2,8 @@
 
   python -m sim.link.relay --drone sim:5600 --world sim/worlds/seed_0004 --run /run_out
 
-It knows the drone's true place from truth.csv, which neither the station nor the drone can read. While the file radio_cut
-exists in the run folder, the radio is off. What it did is written to radio.csv.
+It knows the drone's true place from truth.csv, and the operator's, who wears the station, from operator.csv if there is one. Neither the station
+nor the drone can read these. While the file radio_cut exists in the run folder, the radio is off. What it did is written to radio.csv.
 """
 
 from __future__ import annotations
@@ -42,12 +42,17 @@ class Tail:
         self.path = path
 
     def place(self) -> np.ndarray | None:
+        """In simulator truth: the second to fourth number of the line."""
+        row = self.row()
+        return np.array(row[1:4]) if row and len(row) >= 4 else None
+
+    def row(self) -> list[float] | None:
         try:
             with self.path.open("rb") as file:
                 file.seek(0, 2)
                 file.seek(max(0, file.tell() - 400))
                 lines = file.read().split(b"\n")[1:-1]
-            return np.array([float(v) for v in lines[-1].split(b",")[1:4]])
+            return [float(v) for v in lines[-1].split(b",")]
         except (OSError, IndexError, ValueError):
             return None
 
@@ -80,7 +85,7 @@ def run(args: argparse.Namespace) -> None:
     station_side, drone_side = (socket.socket(socket.AF_INET, socket.SOCK_DGRAM) for _ in range(2))
     station_side.bind(("", args.port))
     station: tuple[str, int] | None = None
-    truth, cut, noted_s = Tail(args.run / "truth.csv"), args.run / "radio_cut", 0.0
+    truth, operator, cut, noted_s = Tail(args.run / "truth.csv"), Tail(args.run / "operator.csv"), args.run / "radio_cut", 0.0
     with (args.run / "radio.csv").open("w", encoding="utf-8") as log:
         log.write("time_s,strength_dbm,loss,up_offered,up_arrived,up_bytes,down_offered,down_arrived,down_bytes\n")
         while True:
@@ -95,6 +100,8 @@ def run(args: argparse.Namespace) -> None:
                 except OSError:
                     pass  # the same, reported late
             if now - relay.looked_s >= LOOK_S:
+                if (worn_at := operator.place()) is not None:
+                    relay.station_at = worn_at
                 relay.look(truth.place(), cut.exists(), now)
             for packet in relay.up.arrived(now, relay.loss):
                 try:
@@ -120,7 +127,7 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=5600, help="where the station finds the drone")
     parser.add_argument("--world", type=Path, help="folder with meta.json. Without it the radio reaches everywhere")
     parser.add_argument("--everywhere", action="store_true", help="walls do not weaken the radio")
-    parser.add_argument("--run", type=Path, required=True, help="folder with truth.csv")
+    parser.add_argument("--run", type=Path, required=True, help="folder with truth.csv, and operator.csv if somebody walks about")
     parser.add_argument("--kbit", type=float, default=1000.0, help="what the radio carries per second")
     parser.add_argument("--delay-ms", type=float, default=20.0, help="how long a packet takes at least")
     parser.add_argument("--loss", type=float, default=0.0, help="share of transmissions lost to interference, on top of what the walls do. Each packet has 3 tries")

@@ -14,6 +14,9 @@ services:
       BUZZ_PACE: ${BUZZ_PACE:-1}     # simulated seconds per second. Below 1 on a busy computer
       BUZZ_WORLD: ${BUZZ_WORLD:-}   # a folder name in sim/worlds, empty for the test room
       BUZZ_RUN_DIR: ${BUZZ_RECORD:+/run_out}
+      BUZZ_OPERATOR: ${BUZZ_OPERATOR:-}   # what the operator does, see sim/person/walk.py. Empty: there is none, and the drone starts on the ground
+      BUZZ_OPERATOR_SEED: ${BUZZ_OPERATOR_SEED:-0}
+      BUZZ_OPERATOR_START_S: ${BUZZ_OPERATOR_START_S:-60}
     volumes:
       - .:/buzz:ro
       - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
@@ -63,6 +66,17 @@ services:
     cpu_shares: 4096
     mem_limit: 256m
     depends_on: [sim]
+  chest:                        # part of the simulator: the sensors on the operator's chest, by wire to the station
+    image: buzz/station
+    command: -m sim.person.chest --station station:5700 --world sim/worlds/${BUZZ_WORLD:-} --run /run_out --seed ${BUZZ_OPERATOR_SEED:-0}
+    environment: {OPENBLAS_NUM_THREADS: "1"}
+    volumes:
+      - .:/buzz:ro
+      - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
+    init: true
+    mem_limit: 512m
+    profiles: [operator]        # so whoever stops these containers has to name it too, or this one and the network stay
+    depends_on: [station]
   station:                      # its own computer: reaches the drone only over the radio
     image: buzz/station
     build: {context: ., dockerfile: docker/station/Dockerfile, target: station}

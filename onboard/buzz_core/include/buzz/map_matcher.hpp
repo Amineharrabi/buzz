@@ -62,6 +62,8 @@ class MapMatcher {
 
   // Rays in the frame of the position estimate. Only what is on the map already helps, so call this before adding them to it.
   void match(const VoxelMap& map, const Vec3& origin, const std::vector<VoxelMap::Ray>& rays, Trust trust);
+  // A picture was taken from here that must not change the fix. The drone has drifted all the same, and the next match has to know how far.
+  void skip(const Vec3& origin, Trust trust);
 
   const FrameFix& fix() const { return fix_; }
   bool matched() const { return matched_; }  // whether the last picture fitted the map

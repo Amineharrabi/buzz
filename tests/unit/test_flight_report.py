@@ -11,6 +11,8 @@ import pytest
 
 from eval.flight_report import close_to_goal, closest_approach, detection_delay, judge, landed_home, measure_drift, way_flown
 from eval.goals import pick_goal, to_drone_frame
+from sim.person.body import body
+from sim.person.walk import DockPose
 from sim.sensors.small import FlowModel, RangeModel, measure_flow, measure_range
 from sim.worldgen.generate import make_world
 from sim.worldgen.params import sample
@@ -26,11 +28,11 @@ def _scene(*solids: Solid) -> Scene:
 
 def test_contact_is_measured_from_the_hull_not_the_centre() -> None:
     wall = Solid("wall", "box", (1.0, 0.0, 1.0), (0.1, 4.0, 2.0), "wall")
-    gap, name = closest_approach(_scene(wall), np.array([[0.80, 0.0, 1.0]]), LEVEL)
+    gap, name = closest_approach([wall], np.array([[0.80, 0.0, 1.0]]), LEVEL)
     assert name == "wall"
     assert gap == pytest.approx(0.10, abs=1e-6)
     turned = np.array([[math.cos(math.pi / 8), 0.0, 0.0, math.sin(math.pi / 8)]])
-    assert closest_approach(_scene(wall), np.array([[0.86, 0.0, 1.0]]), turned)[0] == pytest.approx(0.09 - 0.0707, abs=1e-3)
+    assert closest_approach([wall], np.array([[0.86, 0.0, 1.0]]), turned)[0] == pytest.approx(0.09 - 0.0707, abs=1e-3)
 
 
 def _write_flight(folder: Path, estimate_scale: float = 1.0, claims_goal: bool = True, turns_round: bool = True) -> None:
@@ -142,7 +144,7 @@ def test_goals_lie_in_open_space_inside_the_building(seed: int) -> None:
     assert goal == pick_goal(scene, seed)
     assert 0 < goal[0] < scene.width
     assert 0 < goal[1] < scene.depth
-    assert closest_approach(scene, np.array([goal]), LEVEL)[0] > 0.3
+    assert closest_approach(scene.solids, np.array([goal]), LEVEL)[0] > 0.3
     ahead = to_drone_frame(scene, (scene.start[0], scene.start[1] + 3.0, 1.0))
     assert ahead == pytest.approx((3.0, 0.0, 1.0), abs=1e-3)
 
@@ -173,3 +175,12 @@ def test_range_follows_the_tilt() -> None:
     turn = np.array([[1, 0, 0], [0, math.cos(tilt), -math.sin(tilt)], [0, math.sin(tilt), math.cos(tilt)]])
     assert measure_range(None, np.array([0, 0, 1.0]), turn, model, np.random.default_rng(0)) == pytest.approx(1.0 / math.cos(tilt))
     assert math.isnan(measure_range(None, np.array([0, 0, 5.0]), np.eye(3), model, np.random.default_rng(0)))
+
+
+def test_the_range_sensor_sees_the_ledge_and_then_the_floor() -> None:
+    model, rng = RangeModel(noise_base=0.0, noise_per_metre=0.0), np.random.default_rng(0)
+    dock = DockPose(0.0, (2.0, 3.0, 1.35), 0.7, (0.0, 0.0, 0.0), True)
+    over = np.array([2.0, 3.0, 1.45])
+    assert measure_range(None, over, np.eye(3), model, rng, body(dock)) == pytest.approx(0.1175, abs=1e-6)
+    ahead = over + [0.4 * math.cos(0.7), 0.4 * math.sin(0.7), 0.0]
+    assert measure_range(None, ahead, np.eye(3), model, rng, body(dock)) == pytest.approx(1.45, abs=1e-6)

@@ -9,12 +9,10 @@ Checked 2026-12-23.
 | RAM | 24 GB, Docker limited to 11.6 GB | the main limit on parallel simulations |
 | System | Windows 11 Pro, WSL 3.0, Docker 29.9 | everything runs in containers |
 
-## Known quirk: stray quote in PATH
+## Known quirk: a stray quote in PATH
 
-The system PATH on this PC contains the entry `C:\Program Files (x86)\cloudflared"` with an unbalanced quote.
-Programs such as Docker's credential helper lookup then miss every entry after it, and image downloads fail with
-`docker-credential-desktop: executable file not found in %PATH%`. `buzz.py` removes the quote for the processes it
-starts. The permanent fix is to delete that quote in Windows' environment variable settings.
+If an entry of the Windows PATH ends in a single quotation mark, programs such as Docker's credential helper miss every entry after it, and image downloads fail
+with `docker-credential-desktop: executable file not found in %PATH%`. `buzz.py` removes such quotes for the processes it starts.
 
 ## Rendering benchmark
 

@@ -177,11 +177,15 @@ MapMatcher::Plane MapMatcher::fit(const std::vector<Vec3>& spots, double voxel) 
   return {mean, {axes[0][thin], axes[1][thin], axes[2][thin]}, std::sqrt(std::max(0.0, square[thin][thin])), true};
 }
 
-void MapMatcher::match(const VoxelMap& map, const Vec3& origin, const std::vector<VoxelMap::Ray>& rays, Trust trust) {
+void MapMatcher::skip(const Vec3& origin, Trust trust) {
   matched_ = false;
   if (trust != Trust::kLost) blind_s_ = 0.0;
   drift_since(origin, trust);
   strayed_ = strayed_ && since_lost_m_ < config_.search_within_m;
+}
+
+void MapMatcher::match(const VoxelMap& map, const Vec3& origin, const std::vector<VoxelMap::Ray>& rays, Trust trust) {
+  skip(origin, trust);
   std::vector<Vec3> all;
   for (const auto& ray : rays) {
     const double far = norm(ray.end - origin);

@@ -29,8 +29,11 @@ case "$mode" in
       cp -r "/buzz/sim/worlds/$BUZZ_WORLD" /buzz/sim/worlds/textures "$gen/"
       worlds="$gen/$BUZZ_WORLD" world="$BUZZ_WORLD"
       mv "$worlds/world.sdf" "$worlds/$world.sdf"  # PX4 expects the file to carry the world's name
-      # Start on the ground below the operator's chest. The dock itself arrives in M6.
-      PX4_GZ_MODEL_POSE=$(python3 -c "import json; s=json.load(open('$worlds/meta.json'))['start']; print(*s['position'][:2], 0.02, 0, 0, s['yaw'], sep=',')")
+      if [ -n "${BUZZ_OPERATOR:-}" ]; then  # somebody wears the dock, and the drone starts in it
+        PX4_GZ_MODEL_POSE=$(python3 -m sim.person.gazebo "$worlds/$world.sdf" --script "$BUZZ_OPERATOR" --seed "${BUZZ_OPERATOR_SEED:-0}" --start "${BUZZ_OPERATOR_START_S:-60}")
+      else  # on the ground, at the same place
+        PX4_GZ_MODEL_POSE=$(python3 -c "import json; s=json.load(open('$worlds/meta.json'))['start']; print(*s['position'][:2], 0.02, 0, 0, s['yaw'], sep=',')")
+      fi
       export PX4_GZ_MODEL_POSE
     else
       worlds="$gen/worlds" world=empty_room
@@ -50,6 +53,7 @@ case "$mode" in
     fi
     if [ -n "${BUZZ_RUN_DIR:-}" ]; then
       python3 -m sim.truth.recorder "$truth" "$BUZZ_RUN_DIR/truth.csv" &
+      [ -z "${BUZZ_OPERATOR:-}" ] || python3 -m sim.truth.recorder /truth/operator "$BUZZ_RUN_DIR/operator.csv" &
     fi
     exec /opt/px4-gazebo/bin/px4 -d ;;
   *) exec "$mode" "$@" ;;

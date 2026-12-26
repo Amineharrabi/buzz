@@ -21,6 +21,7 @@ def test_the_newest_complete_line_says_where_the_drone_is(tmp_path: Path) -> Non
     file.write_text("time_s,x,y,z,qw,qx,qy,qz\n1.0,1,2,3,1,0,0,0\n1.02,1.5,2.5,3.5,1,0,0,0\n1.04,9", encoding="utf-8")
     place = Tail(file).place()
     assert place is not None and place.tolist() == [1.5, 2.5, 3.5]
+    assert Tail(file).row() == [1.02, 1.5, 2.5, 3.5, 1.0, 0.0, 0.0, 0.0]
 
 
 def passed_on(relay: Relay, at: np.ndarray, cut: bool, start_s: float) -> int:

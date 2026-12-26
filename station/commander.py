@@ -15,9 +15,11 @@ from station.exploring.scout import Point, Scout, View
 from station.mapping.mapper import Mapper
 from station.mapping.scan import Scan
 
-IN_FLIGHT = ("climbing", "idle", "going", "returning", "holding", "backing_out")
+IN_FLIGHT = ("climbing", "idle", "going", "returning", "following", "docking", "holding", "backing_out")
+HOMEWARD = ("returning", "following")
+MEETING = ("returning", "following", "docking")  # it needs to know where the operator is right now
 OVER = ("landing", "done", "aborted")
-HOVER_M = 1.0  # above the takeoff point: where the drone starts and ends
+HOVER_M = 1.0  # above the takeoff point: where the drone starts and ends, unless it is known where the operator is
 
 
 class Kind(Enum):
@@ -82,6 +84,7 @@ class Commander:
     aim: Aim = Aim.NOTHING
     outcome: str = ""               # why scouting ended
     goals: int = 0
+    home: Point = (0.0, 0.0, HOVER_M)  # on the map. Moves with the operator
     first_id: int = 0               # the drone ignores requests older than the newest it knows, also after the station was restarted
     _last_id: int = 0
     _waiting: Request | None = None
@@ -103,7 +106,7 @@ class Commander:
 
     def forget_the_map(self) -> None:
         """The drone starts again from another place. What it was asked before means nothing there."""
-        self.mapper, self.scout, self._waiting, self._idle_since = Mapper(), Scout(), None, None
+        self.mapper, self.scout, self._waiting, self._idle_since = Mapper(self.mapper.config, self.mapper.camera), Scout(self.scout.config), None, None
 
     def recall(self) -> None:
         """Overrides everything else, including a request that is still on its way."""
@@ -153,7 +156,7 @@ class Commander:
     def _scout(self, now_s: float, status: Status, behind: bool) -> Request | None:
         if status.phase == "wait_estimate":
             return self._ask(now_s, Kind.LAUNCH) if now_s - self._sent_s > self.config.answer_s else None
-        if status.home_cause == "link_lost" and status.phase == "returning":
+        if status.home_cause == "link_lost" and status.phase in HOMEWARD:
             if self._resumes >= self.config.most_resumes or status.seconds_left < self.config.least_resume_s:
                 return None
             self._resumes += 1
@@ -200,7 +203,7 @@ class Commander:
 
     def _think(self, now_s: float, status: Status) -> View | None:
         self._thought_s = now_s
-        return self.scout.choose(self.mapper, self._place(status), (0.0, 0.0, HOVER_M), status.seconds_left, status.way_home_m)
+        return self.scout.choose(self.mapper, self._place(status), self.home, status.seconds_left, status.way_home_m)
 
     def _place(self, status: Status) -> Point:
         """Where the drone is on the map."""

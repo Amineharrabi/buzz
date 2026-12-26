@@ -34,11 +34,16 @@ okvis::ViParameters read_settings(const std::string& file) {
 
 // How well an offset measured at rest is known, in rad/s. It drifts a little as the drone warms up.
 constexpr double kMeasuredOffset = 3.0e-4;
+// On somebody's chest it never stands still, and nobody knows the offset. Then vision has to work it out in flight, so it may change this freely
+// (rad/s^2 per square root of hertz, docs/decisions.md D58). With the tight value for a known offset the heading was 5 degrees off after a flight.
+constexpr double kFreeOffset = 3.0e-4;
 
 okvis::ViParameters with_offset(okvis::ViParameters parameters, const std::optional<std::array<double, 3>>& gyro_offset) {
   if (gyro_offset) {
     parameters.imu.g0 = {(*gyro_offset)[0], (*gyro_offset)[1], (*gyro_offset)[2]};
     parameters.imu.sigma_bg = kMeasuredOffset;
+  } else {
+    parameters.imu.sigma_gw_c = kFreeOffset;
   }
   return parameters;
 }

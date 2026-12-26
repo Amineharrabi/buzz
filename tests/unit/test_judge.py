@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 
+import numpy as np
 import pytest
 
-from eval.judge import MAX_SLOWDOWN, dropout_failures, fault_missing, judge_budget, judge_radio, overload, plan, reaction_ms, scout_failures, slowdown
+from eval.dock_report import LANDS_BESIDE, dock_failures
+from eval.flight_report import Home, judge
+from eval.judge import (MAX_SLOWDOWN, back_to_operator, dropout_failures, fault_missing, judge_budget, judge_radio, overload, plan, reaction_ms, scout_failures, slowdown)
 from runner.flying import void_reason
+from sim.worldgen.generate import make_world, write_world
+from sim.worldgen.params import sample
 
 ALONE = {"cameras": True, "alone": True}
 SHARED = {"cameras": True}
@@ -181,3 +187,53 @@ def test_after_landing_the_map_has_to_be_complete_whatever_the_radio_did(tmp_pat
         assert any("cells of the map" in line for line in judge_radio(tmp_path, config)[1])
     (tmp_path / "radio.csv").unlink()
     assert "no record of the radio" in judge_radio(tmp_path, {})[1][0]
+
+
+WORN = {"scout": True, "go": False, "operator": "follow", "operator_seed": 0, "operator_start_s": 60.0}
+
+
+def test_a_walk_that_is_not_possible_is_noticed_before_the_flight(tmp_path: Path) -> None:
+    """In building 3 rubble lies behind the front door. The simulator would only stop, and the flight would look like one of the drone's failures."""
+    worlds = {seed: write_world(make_world(sample(seed)), tmp_path)[0] / "meta.json" for seed in (3, 4)}
+    assert "building 3: the operator cannot follow" in plan(WORN, worlds[3])["refused"]
+    assert plan(WORN, worlds[4]) == {"mission": "hold 0", "goals": [], "dock_height_m": pytest.approx(1.35)}
+    assert plan({**WORN, "operator": "stand"}, worlds[3])["dock_height_m"] == pytest.approx(1.35)
+    assert "needs a building" in plan(WORN, None)["refused"]
+
+
+def write_landing(folder: Path, reason: str, beside_m: float) -> None:
+    """The operator walks 6 m north from 10 to 16 s. The radio is gone from 16 s on, and the drone lands in front of them."""
+    t = np.arange(0.0, 60.0, 0.05)
+    north, height = np.interp(t, [10, 16], [0.0, 6.0]), np.interp(t, [2, 3, 50, 53], [1.35, 1.5, 1.5, 0.02])
+    y = np.interp(t, [3, 8, 20, 30], [0.0, 9.0, 9.0, 6.0 + beside_m])
+    head = "time_s,x,y,z,qw,qx,qy,qz"
+    look = f"{math.cos(math.pi / 4)},0,0,{math.sin(math.pi / 4)}"
+    (folder / "operator.csv").write_text("\n".join([head, *(f"{a},2.0,{b},1.35,{look}" for a, b in zip(t, north))]), encoding="utf-8")
+    (folder / "truth.csv").write_text("\n".join([head, *(f"{a},2.0,{b},{c},{look}" for a, b, c in zip(t, y, height))]), encoding="utf-8")
+    (folder / "track.csv").write_text("\n".join(["time_s,x,y,z,yaw,trust,lamp", *(f"{a},{b},0,{c},0,good,0" for a, b, c in zip(t[::2], y[::2], height[::2]))]), encoding="utf-8")
+    steps = [(2, "climbing", "none", ""), (4, "idle", "none", ""), (24, "returning", "link_lost", "radio link lost"), (50, "landing", "link_lost", reason), (54, "aborted", "link_lost", reason)]
+    (folder / "events.jsonl").write_text("\n".join(json.dumps({"time_s": a, "phase": b, "dock_phase": "", "home_cause": c, "goal": "none", "reason": d}) for a, b, c, d in steps), encoding="utf-8")
+
+
+def judged(folder: Path, expect_dock: bool) -> list[str]:
+    events = [json.loads(line) for line in (folder / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    dock, home = back_to_operator({"expect_dock": expect_dock}, folder, events)
+    return [*judge(folder, None, [], may_back_out=True, home=home).failures, *dock_failures(dock, expect_dock)]
+
+
+def test_without_a_radio_landing_in_front_of_the_operator_is_right(tmp_path: Path) -> None:
+    write_landing(tmp_path, LANDS_BESIDE[0], beside_m=1.2)
+    assert judged(tmp_path, expect_dock=False) == []
+    with_radio = judged(tmp_path, expect_dock=True)
+    assert any("ended as aborted" in f for f in with_radio) and any("not in the dock" in f for f in with_radio)
+    write_landing(tmp_path, "position lost", beside_m=1.2)
+    assert judged(tmp_path, expect_dock=False) == ["the flight ended as aborted: position lost"]
+    write_landing(tmp_path, LANDS_BESIDE[0], beside_m=1.8)
+    assert judged(tmp_path, expect_dock=False) == ["landed 1.8 m from where it last knew the operator"]
+
+
+def test_home_is_the_start_if_nobody_wears_the_dock(tmp_path: Path) -> None:
+    write_landing(tmp_path, LANDS_BESIDE[0], beside_m=1.2)
+    failures = judge(tmp_path, None, [], may_back_out=True).failures
+    assert any("m from the start" in f for f in failures) and any("ended as aborted" in f for f in failures)
+    assert judge(tmp_path, None, [], may_back_out=True, home=Home((2.0, 7.2), "the operator", 0.1, LANDS_BESIDE)).passed

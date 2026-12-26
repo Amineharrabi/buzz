@@ -1,7 +1,8 @@
 """Plan and judge flights. Runs inside the simulator container, so the host needs no Python packages.
 
-  python -m eval.judge plan <config.json> [meta.json]     prints {"mission": ..., "goals": [...]}
+  python -m eval.judge plan <config.json> [meta.json]     prints {"mission": ..., "goals": [...]}, or {"refused": why} if the operator cannot do that there
   python -m eval.judge flight <run folder> [meta.json]    prints {"passed": ..., "lines": [...]}, headline first
+  python -m eval.judge rate <folder of runs> --trials <JSON>   the same for many trials with a standing operator, see docking_rate in runner/flying.py
 """
 
 from __future__ import annotations
@@ -14,11 +15,15 @@ from pathlib import Path
 from typing import Any
 
 from eval.coverage import explored
-from eval.flight_report import detection_delay, judge, read_truth
+from eval.dock_report import LANDS_BESIDE, DockResult, dock_failures, dock_line, judge_dock, judge_rate, read_track, save
+from eval.flight_report import Home, detection_delay, judge, read_truth
 from eval.goals import pick_goal, to_drone_frame
 from eval.hover_report import load_bumps, load_run
 from eval.map_picture import draw
 from eval.map_report import judge_map, levels_visited
+from sim.person.mover import walk_config
+from sim.person.route import NoWay
+from sim.person.walk import Walk
 from sim.worldgen.metadata import load_scene
 from station.mapping.layout import load_layout
 
@@ -39,13 +44,26 @@ LATE_MS, MAX_LATE = 300, 0.02  # of simulated time: pictures worked out later th
 def plan(config: Config, meta: Path | None) -> dict[str, Any]:
     """The mission text for the pilot, and the goals to check afterwards."""
     if config.get("scout"):
-        return {"mission": "hold 0", "goals": []}  # everything comes from the station
+        plan_ = {"mission": "hold 0", "goals": []}  # everything comes from the station
+        return {**plan_, **with_operator(config, meta)} if config.get("operator") else plan_
     if not config["go"]:
         return {"mission": f"launch; hold {config['hold_s']}; land", "goals": []}
     assert meta is not None
     scene = load_scene(meta)
     goal = to_drone_frame(scene, pick_goal(scene, scene.seed, level=config.get("level", 0)))
     return {"mission": f"launch; go {goal[0]} {goal[1]} {goal[2]}; hold 2; home", "goals": [goal]}
+
+
+def with_operator(config: Config, meta: Path | None) -> dict[str, Any]:
+    """How high the dock is. Rubble may be in the operator's way. Then there is nothing to fly, and that is better known before the simulator starts."""
+    if meta is None:
+        return {"refused": "an operator needs a building to walk in"}
+    scene = load_scene(meta)
+    try:
+        Walk(scene, config["operator"], config["operator_seed"], walk_config(config["operator_start_s"]))
+    except NoWay as error:
+        return {"refused": str(error)}
+    return {"dock_height_m": scene.start[2]}
 
 
 def judge_hover(config: Config, folder: Path) -> tuple[list[str], str]:
@@ -118,11 +136,21 @@ def dropout_failures(config: Config, events: list[dict[str, Any]]) -> list[str]:
     return [] if ("link_lost", "none") in zip(causes, causes[1:]) else ["did not carry on after the dropout"]
 
 
+def back_to_operator(config: Config, folder: Path, events: list[dict[str, Any]]) -> tuple[DockResult, Home]:
+    """How it met the operator and docked, and what that means for the rest of the judging: the place is up to dock_failures, and so is every landing beside them."""
+    lands_beside, track = not config.get("expect_dock", True), read_track(folder)
+    lost_s = next((e["time_s"] - LINK_PATIENCE_S for e in events if e["home_cause"] == "link_lost"), math.inf)
+    dock = save(judge_dock(track, lost_s if lands_beside else math.inf), folder)
+    x, y = track.dock[-1, :2]
+    return dock, Home((float(x), float(y)), "the operator", math.inf, LANDS_BESIDE if lands_beside else ())
+
+
 def judge_scout(config: Config, folder: Path, meta: Path) -> tuple[list[str], list[str]]:
     """Exploring: home again for the right reason and with the battery reserve untouched. Returns report lines and failures."""
     scene = load_scene(meta)
-    result = judge(folder, scene, [], expect_home=True, may_back_out=True)
     events = [json.loads(line) for line in (folder / "events.jsonl").read_text(encoding="utf-8").splitlines()]
+    dock, home = back_to_operator(config, folder, events) if config.get("operator") else (None, Home())
+    result = judge(folder, scene, [], expect_home=True, may_back_out=True, home=home)
     cause = events[-1]["home_cause"]
     turned = next((e for e in events if e["home_cause"] != "none"), None)
     down = next((e for e in events if e["phase"] == "landing"), None)
@@ -133,13 +161,16 @@ def judge_scout(config: Config, folder: Path, meta: Path) -> tuple[list[str], li
     failures = [*result.failures, *dropout_failures(config, events), *scout_failures(events, charge, config["home_cause"]), *fault_missing(config, fault, timed, turned["time_s"] if turned else math.inf)]
     nearest = f"closest {result.closest_m} m to a {result.closest_to}" if result.closest_to else "never close to anything"
     lines_ = [f"home because of {cause}, {result.drift.travelled_m} m in {result.flight_s} s, {100 * min(charge):.0f}% battery left, {nearest}, "
-              f"drift {result.drift.max_m} m ({result.drift.percent}%), landed {result.landed_from_start_m} m from the start"]
+              f"drift {result.drift.max_m} m ({result.drift.percent}%), landed {result.landed_from_start_m} m from the {'operator' if config.get('operator') else 'start'}"]
     if turned and down:
         lines_.append(f"turned back at {turned['time_s']:.0f} s with {100 * turned['charge']:.0f}% battery, over the takeoff point {down['time_s'] - turned['time_s']:.0f} s later")
     share, levels = explored(scene, load_layout(folder / "map.npz"))
     lines_.append(f"explored {100 * share:.0f}% of the floor it could have reached, per storey {[round(100 * s) for s in levels]}%")
     if (done := sum(s >= FAIR_PART for s in levels)) < (wanted := config.get("storeys", 0)):
         failures.append(f"explored only {done} of {wanted} storeys")
+    if dock:
+        lines_.append(dock_line(dock))
+        failures += dock_failures(dock, config.get("expect_dock", True), config.get("must_meet", False))
     if fault:
         where = f" at {[round(v, 1) for v in fault['centre']]}" if "centre" in fault else ""
         lines_.append(f"fault: {fault['kind']}{where}, from {fault['time_s']:.0f} s on")
@@ -321,11 +352,15 @@ def judge_flight(folder: Path, meta: Path | None) -> dict[str, Any]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("what", choices=["plan", "flight"])
+    parser.add_argument("what", choices=["plan", "flight", "rate"])
     parser.add_argument("path", type=Path)
     parser.add_argument("meta", type=Path, nargs="?")
+    parser.add_argument("--trials", type=json.loads, default=[])
     args = parser.parse_args()
-    if args.what == "plan":
+    if args.what == "rate":
+        passed, lines = judge_rate(args.trials, args.path)
+        print(json.dumps({"passed": passed, "lines": lines}))
+    elif args.what == "plan":
         print(json.dumps(plan(json.loads(args.path.read_text(encoding="utf-8")), args.meta)))
     else:
         print(json.dumps(judge_flight(args.path, args.meta)))

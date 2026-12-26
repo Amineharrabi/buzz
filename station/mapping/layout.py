@@ -26,7 +26,7 @@ class Storey:
     """One floor of the building. cells[ix, iy] covers origin + (ix, iy) * resolution and the next resolution metres."""
 
     number: int                 # stays the same for good, even if storeys are found below it later
-    floor_z: float
+    floor_z: float  # above the ground outside, wherever the drone took off
     cells: np.ndarray           # uint8, values of Cell
     changed_in: np.ndarray      # uint32, layout version in which each cell last changed
 

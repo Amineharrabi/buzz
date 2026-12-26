@@ -7,9 +7,11 @@
 #include <string_view>
 #include <vector>
 
+#include "buzz/docking.hpp"
 #include "buzz/energy.hpp"
 #include "buzz/flown_web.hpp"
 #include "buzz/map_matcher.hpp"
+#include "buzz/meeting.hpp"
 #include "buzz/path_follower.hpp"
 #include "buzz/glass_finder.hpp"
 #include "buzz/planner.hpp"
@@ -28,6 +30,8 @@ enum class NavPhase {
   kIdle,          // hovering, ready for a goal
   kGoing,         // flying to a goal
   kReturning,     // flying home
+  kFollowing,     // near the operator, or where they should be: keeps its distance until they stand still
+  kDocking,       // the last metre, see docking.hpp
   kHolding,       // vision lost: stop, lamp on, wait a moment for it to come back
   kBackingOut,    // slowly back along the trail to where vision was good
   kLanding,
@@ -53,7 +57,12 @@ enum class HomeCause {
 std::string_view to_string(HomeCause cause);
 
 struct NavConfig {
-  double height_m{1.0};
+  double height_m{1.0};              // above the floor
+  double dock_height_m{0.0};         // the drone starts in the dock, this high above the floor. 0: it starts on the floor
+  double dock_lamp{0.3};             // brightest the lamp gets above the dock
+  double dock_lamp_m{0.4};           // and so far out it may shine at full power again
+  double leave_dock_m{0.8};          // from the dock it first flies this far straight ahead, away from the operator
+  double rise_from_dock_m{0.08};
   double climb_speed{0.4};
   double cruise_speed{0.8};
   double shaky_speed{0.35};
@@ -92,6 +101,15 @@ struct NavConfig {
   int solid_voxels{12};              // this many occupied voxels right on the trail are no false echo: the way is blocked
   int mend_cells{4000};              // the planner may look at this many cells to get around something on the trail
   double mend_s{2.0};                // try that for so long, then take another way
+  double follow_speed{1.3};          // near the operator, where the way is clear. People walk at up to about 1.3 m/s
+  double give_way_acceleration{2.0};  // m/s^2, away from somebody who walks towards the drone. It has to lean by 12 degrees for that
+  double meet_within_m{3.0};         // this near to the operator, and with the meeting point in sight, the drone stops retracing its way
+  double home_moved_m{0.7};          // plan the way home anew if its end has moved this far
+  double dock_leave_s{1.5};          // if the position is lost in front of the chest, it first moves away for so long, and only then stops and lands
+  double wait_s{45.0};               // where the operator should be. Then the drone lands, because on the floor it lasts longer
+  int max_dockings{2};               // each with a few tries of its own. Then it lands in front of the operator
+  MeetingConfig meeting{};
+  DockConfig docking{};
   EnergyConfig energy{};
   FollowConfig follow{};
 };
@@ -104,6 +122,7 @@ struct NavCommand {
   bool request_offboard{false};
   bool request_arm{false};
   bool request_land{false};
+  bool request_stop{false};   // it sits in the dock: motors off at once, without asking whether it has landed
   double lamp{0.0};           // 0 to 1
   std::string_view reason{};  // why the drone gave up on what it was asked to do
 };
@@ -121,7 +140,7 @@ class Navigator {
   bool land();
 
   // New depth picture, already turned into rays in the same frame as the position. Also corrects the position by it.
-  void see(const Vec3& origin, const std::vector<VoxelMap::Ray>& rays, bool dusty = false);
+  void see(const Vec3& origin, const std::vector<VoxelMap::Ray>& picture, bool dusty = false);
   void see_battery(double time_s, double power_w, double charge) { energy_.measure(time_s, power_w, charge); }
   // Call whenever anything arrives from the station. Once it has been heard, silence means the link is lost.
   void hear_station(double time_s) { heard_s_ = time_s; }
@@ -129,6 +148,13 @@ class Navigator {
   void see_brightness(double brightness) { brightness_ = brightness; }
   // The position has slid away by about this much, and vision was cut off for that.
   void see_slide(double metres) { matcher_.slid(metres); }
+  // Where the operator is now, from the station, in the frame of the position estimate. From the first time on, home is with them.
+  void see_operator(const DockPlace& place);
+  // Where they have walked, in the same frame, one place after the other from the start. Returns false for any other than next_step().
+  bool see_step(std::uint32_t number, const Vec3& place);
+  std::uint32_t next_step() const { return web_.next_step(); }
+  // A marker of the dock. state is that of the moment of the picture, in the frame of the position estimate.
+  void see_marker(const MarkerSeen& marker, const VehicleState& state) { docking_.see(marker, on_map(state)); }
 
   // Call at a steady rate. trust says how far the position can be believed.
   NavCommand update(const VehicleState& state, Trust trust);
@@ -149,6 +175,10 @@ class Navigator {
   const VoxelMap& map() const { return map_; }
   const Trail& trail() const { return trail_; }
   Vec3 home() const { return home_; }
+  bool meets_operator() const { return meeting_.known(); }
+  DockPhase dock_phase() const { return docking_.phase(); }
+  bool docked() const { return docked_; }
+  const Docking& docking() const { return docking_; }
   HomeCause home_cause() const { return home_cause_; }
   double way_home_m() const;     // along the planned way or, if there is none yet, through places it has flown through
   double charge() const { return energy_.charge(now_); }
@@ -162,6 +192,7 @@ class Navigator {
   bool in_flight() const;
   bool usable() const { return state_.estimate_valid && is_finite(state_.position); }
   bool measures_movement(Trust trust) const { return trust != Trust::kLost || state_.flow_works; }
+  bool in_time_to_leave_dock() const { return phase_ == NavPhase::kDocking && now_ - blind_since_ <= config_.dock_leave_s; }
   void hold_here();
   double yaw_with_most_to_see() const;
   void back_out();
@@ -171,9 +202,24 @@ class Navigator {
   void step_ground(Trust trust);
   void step_climb(double dt);
   void step_travel(double dt, Trust trust);
-  void step_hold(Trust trust);
+  void step_hold(double dt, Trust trust);
   void step_back_out(double dt, Trust trust);
   void step_landing(Trust trust);
+  void step_follow(double dt, Trust trust);
+  void step_dock(Trust trust);
+  void start_docking();
+  void step_idle(double dt, Trust trust);
+  bool steps_aside(double dt, Trust trust);
+  bool keep_distance(const std::optional<Vec3>& point, double dt, Trust trust);
+  void put_operator_on_map(bool drone_follows);
+  std::vector<VoxelMap::Ray> without_operator(const Vec3& origin, const std::vector<VoxelMap::Ray>& rays) const;
+  bool in_their_way() const;
+  double leads_to_operator() const;
+  bool gives_way() const;
+  Vec3 bound_for() const;
+  bool near_operator();
+  void watch_operator();
+  double hover_height() const { return config_.dock_height_m > 0.0 ? config_.dock_height_m + config_.rise_from_dock_m : config_.height_m; }
   bool found_again(Trust trust);
   bool room_below(double height_m) const;
   void resume_climb();
@@ -183,6 +229,7 @@ class Navigator {
   void watch_battery();
   void watch_link();
   bool face_goal(double dt);
+  bool turn_to(double wanted, double dt);  // on the spot. True once it is done
   bool trail_is_blocked() const;
   struct Anchor {
     Vec3 from{};
@@ -221,7 +268,17 @@ class Navigator {
   VehicleState state_{};
   NavPhase phase_{NavPhase::kWaitEstimate};
   GoalResult goal_result_{GoalResult::kNone};
-  Vec3 home_{};
+  Vec3 home_{};               // on the floor below the place of takeoff
+  Vec3 takeoff_{};
+  Meeting meeting_;
+  Docking docking_;
+  DockCommand dock_command_{};
+  int dockings_{0};           // since the operator last walked
+  bool lands_next_{false};    // it was asked to land while it docked
+  bool docked_{false};
+  Vec3 home_end_{};           // where the way home ended when it was planned
+  Vec3 called_home_to_{};     // and where the operator was when the battery called the drone home
+  double alone_since_{-1.0};  // at the meeting point, without news of the operator
   double home_yaw_{0.0};
   Vec3 goal_{};
   bool launch_requested_{false};
@@ -242,6 +299,7 @@ class Navigator {
   bool backed_out_{false};  // since vision was lost
   Vec3 resting_at_{};
   double resting_yaw_{0.0};
+  std::optional<double> look_to_{};  // where to turn while it waits for vision
   double trusted_since_{-1.0};
   double blind_since_{-1.0};
   bool landing_blind_{false};  // because it did not know where it was
@@ -264,6 +322,7 @@ class Navigator {
   PlanResult last_search_{PlanResult::kFound};
   int losses_{0};
   double climb_height_{0.0};
+  double left_dock_m_{0.0};
   bool climbed_{false};       // reached its flying height once
   double brightness_{128.0};
   double lamp_{0.0};

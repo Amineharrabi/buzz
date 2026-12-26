@@ -102,3 +102,58 @@ TEST(PathFollower, CreepsIntoSpaceItHasNotSeen) {
   f.start({{0, 0, 1}, {1, 0, 1}}, 0.0);
   EXPECT_LE(fly(f, 1.0, &map).top_speed, 0.16);
 }
+
+// 1 m/s is for corners. Whoever keeps up with a person asks for more, and on a straight way gets it.
+TEST(PathFollower, FliesAsFastAsItIsAskedToOnAStraightWay) {
+  PathFollower f;
+  f.start({{0, 0, 1}, {6, 0, 1}}, 0.0);
+  EXPECT_NEAR(fly(f, 1.3, nullptr).top_speed, 1.3, 0.02);
+  f.start({{0, 0, 1}, {3, 0, 1}, {3, 3, 1}}, 0.0);
+  double in_corner = 0.0;
+  while (!f.arrived()) {
+    f.update(kDt, f.reference().position, f.reference().yaw, 1.3, nullptr, false);
+    if (buzz::norm(f.reference().position - Vec3{3, 0, 1}) < 0.03) in_corner = std::max(in_corner, buzz::norm(f.reference().velocity));
+  }
+  EXPECT_LT(in_corner, 0.4);
+}
+
+// A drone that follows half a second late is 0.65 m behind at 1.3 m/s, and that is no reason to wait for it.
+TEST(PathFollower, LetsAFastDroneBeFurtherBehind) {
+  const auto top_speed = [](double limit) {
+    PathFollower f;
+    f.start({{0, 0, 1}, {12, 0, 1}}, 0.0);
+    std::vector<Vec3> late(static_cast<std::size_t>(0.5 / kDt), Vec3{0, 0, 1});
+    double top = 0.0;
+    for (std::size_t i = 0; i < 400; ++i) {
+      const Vec3 drone = late[i % late.size()];
+      late[i % late.size()] = f.update(kDt, drone, 0.0, limit, nullptr).position;
+      if (i > 200) top = std::max(top, buzz::norm(f.reference().velocity));
+    }
+    return top;
+  };
+  EXPECT_NEAR(top_speed(1.3), 1.3, 0.02);
+  EXPECT_LT(top_speed(0.8), 0.81);
+}
+
+TEST(PathFollower, DoesNotSlowDownInFrontOfAPlaceThatMovesOn) {
+  PathFollower f;
+  f.start({{0, 0, 1}, {4, 0, 1}}, 0.0, 0.9);
+  double slowest = INFINITY;
+  while (!f.arrived()) {
+    f.update(kDt, f.reference().position, f.reference().yaw, 1.0, nullptr);
+    if (f.remaining_m() < 0.5 && !f.arrived()) slowest = std::min(slowest, buzz::norm(f.reference().velocity));
+  }
+  EXPECT_GT(slowest, 0.89);
+  f.update(kDt, f.reference().position, f.reference().yaw, 1.0, nullptr);
+  EXPECT_LT(buzz::norm(f.reference().velocity), 1e-9);  // but it stops there
+}
+
+TEST(PathFollower, GoesOnFromWhereSomebodyElseHasMovedTheReference) {
+  PathFollower f;
+  f.take_over({{1, 0, 1}, {0.6, 0, 0}, 0.3});
+  f.start({f.reference().position, {4, 0, 1}}, f.reference().yaw);
+  f.update(kDt, f.reference().position, 0.0, 1.0, nullptr, false);
+  EXPECT_GT(buzz::norm(f.reference().velocity), 0.55);
+  for (int i = 0; i < 10; ++i) f.face(1.5, kDt);
+  EXPECT_NEAR(f.reference().yaw, 0.3 + 1.2 * 10 * kDt, 1e-9);
+}

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.22)
 project(buzz_core CXX)
 
 add_library(buzz_core STATIC
-  src/voxel_map.cpp src/map_matcher.cpp src/overview.cpp src/planner.cpp src/trail.cpp src/flown_web.cpp src/tracking_monitor.cpp
+  src/voxel_map.cpp src/map_matcher.cpp src/overview.cpp src/planner.cpp src/trail.cpp src/flown_web.cpp src/meeting.cpp src/docking.cpp src/dock_estimate.cpp src/marker_pose.cpp src/tracking_monitor.cpp
   src/path_follower.cpp src/openings.cpp src/glass_finder.cpp src/depth_rays.cpp src/scan_picker.cpp src/navigator.cpp src/energy.cpp
   src/pose.cpp src/vision_gate.cpp src/flow_witness.cpp src/gyro_offset.cpp src/mission_script.cpp src/outbox.cpp)
 target_include_directories(buzz_core PUBLIC
@@ -20,7 +20,7 @@ include(CTest)
 if(BUILD_TESTING)
   find_package(GTest REQUIRED)
   foreach(name frames voxel_map map_matcher planner trail flown_web tracking_monitor path_follower depth_rays scan_picker navigator pose
-               vision_gate flow_witness gyro_offset openings glass_finder energy outbox)
+               vision_gate flow_witness gyro_offset openings glass_finder energy outbox docking marker_pose)
     add_executable(test_${name} test/test_${name}.cpp)
     target_link_libraries(test_${name} buzz_core GTest::gtest_main)
     add_test(NAME ${name} COMMAND test_${name})

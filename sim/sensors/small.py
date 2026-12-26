@@ -6,11 +6,13 @@ Values follow typical parts for tiny drones (PMW3901-class flow, VL53L1-class ra
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
-from sim.sensors.raycast import SceneRays
+from sim.sensors.raycast import SceneRays, SolidRays
+from sim.worldgen.scene import Solid
 
 
 @dataclass(frozen=True)
@@ -39,13 +41,15 @@ class Flow:
     quality: int
 
 
-def measure_range(rays: SceneRays | None, position: np.ndarray, turn: np.ndarray, model: RangeModel, rng: np.random.Generator) -> float:
-    """Distance to whatever is below the drone, NaN out of range. Without a building the floor is at height zero."""
+def measure_range(rays: SceneRays | None, position: np.ndarray, turn: np.ndarray, model: RangeModel, rng: np.random.Generator, more: Sequence[Solid] = ()) -> float:
+    """Distance to whatever is below the drone, NaN out of range. Without a building the floor is at height zero. more: what moves about in it."""
     down = turn @ np.array([0.0, 0.0, -1.0])
     if rays is not None:
         true = float(rays.cast(position, down[None, :], model.longest).distance[0])
     else:
         true = position[2] / -down[2] if down[2] < -0.1 else math.inf
+    if more:
+        true = min(true, float(SolidRays(more).cast(position, down[None, :], model.longest).distance[0]))
     if not true <= model.longest:
         return math.nan
     return max(model.shortest, true + float(rng.normal()) * (model.noise_base + model.noise_per_metre * true))

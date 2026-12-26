@@ -3,11 +3,12 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass
 
 import numpy as np
 
-from sim.worldgen.scene import Scene, rotation
+from sim.worldgen.scene import Scene, Solid, rotation
 
 CHUNK = 4096  # rays handled at once, to keep memory small
 
@@ -15,15 +16,14 @@ CHUNK = 4096  # rays handled at once, to keep memory small
 @dataclass(frozen=True)
 class Hits:
     distance: np.ndarray  # metres along each ray, inf if nothing was hit
-    solid: np.ndarray     # index into SceneRays.materials, -1 if nothing was hit
+    solid: np.ndarray     # index into SolidRays.materials, -1 if nothing was hit
     normal: np.ndarray    # unit surface normal, facing the ray
 
 
-class SceneRays:
-    """The solids of a scene as arrays. Wires and bars are treated as square rods of the same thickness."""
+class SolidRays:
+    """Solids as arrays. Wires and bars are treated as square rods of the same thickness."""
 
-    def __init__(self, scene: Scene) -> None:
-        solids = [*scene.solids, scene.ground()]
+    def __init__(self, solids: Sequence[Solid]) -> None:
         self.materials = np.array([s.material for s in solids])
         self.centre = np.array([s.centre for s in solids])
         self.half = np.array([s.size for s in solids]) / 2
@@ -59,6 +59,13 @@ class SceneRays:
         face = enter[best, rays].argmax(axis=1)
         normal = axes[best, :, face] * -np.sign(along[best, rays, face])[:, None]
         return np.where(hit, found, np.inf), np.where(hit, chosen[best], -1), np.where(hit[:, None], normal, 0.0)
+
+
+class SceneRays(SolidRays):
+    """A whole building with the ground it stands on."""
+
+    def __init__(self, scene: Scene) -> None:
+        super().__init__([*scene.solids, scene.ground()])
 
 
 def camera_rays(width: int, height: int, hfov: float, step: int = 1) -> np.ndarray:

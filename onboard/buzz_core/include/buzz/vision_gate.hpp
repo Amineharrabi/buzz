@@ -38,6 +38,8 @@ class VisionGate {
   static constexpr double kFloorM = 0.10;           // the drone never flies this low, except to land
   static constexpr double kCoastS = 5.0;            // so long the flow sensor alone is good enough to carry on slowly
   static constexpr double kMaxSpeed = 3.0;          // m/s. The drone cannot fly this fast
+  static constexpr double kGuidedS = 0.6;           // since the last marker. They come ten times a second
+  static constexpr double kSmoothM = 0.03;          // from one estimate to the next, off from where its speed would have taken it
   static constexpr double kTooOldS = 0.35;          // the autopilot throws away what is older than 0.4 s (EKF2_DELAY_MAX)
 
   explicit VisionGate(MonitorConfig config = {}) : monitor_(config) {}
@@ -48,6 +50,11 @@ class VisionGate {
 
   // Call regularly, so that silence is noticed too.
   Trust on_tick(double now_s, const FlowWitness& flow);
+
+  // The drone is on its way onto the ledge on the operator's chest, and what the range sensor sees there is not the floor.
+  void set_docking(bool docking) { docking_ = docking; }
+  // A marker on the operator's chest was in sight. Only as long as they are, something else watches over the position, and weaker vision will do.
+  void see_marker(double now_s) { marker_s_ = now_s; }
 
   // The estimator was restarted, so its next output has nothing to do with its last one.
   void forget() {
@@ -81,6 +88,9 @@ class VisionGate {
   bool started_{false};
   bool flown_{false};
   double down_since_s_{-1.0};
+  bool docking_{false};
+  double marker_s_{-1e9};
+  bool guided(double now_s) const { return docking_ && now_s - marker_s_ < kGuidedS; }
   bool coasting_{false};
   double lost_since_s_{-1.0};
   int resets_{0};

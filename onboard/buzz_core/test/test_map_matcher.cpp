@@ -180,3 +180,25 @@ TEST(FrameFix, GoesThereAndBack) {
   const Vec3 p{3, 4, 5}, back = fix.from_map(fix.to_map(p));
   EXPECT_NEAR(buzz::norm(back - p), 0.0, 1e-12);
 }
+
+// While it docks the drone looks at the operator for half a minute and does not correct its position by the map. It has drifted all the same.
+TEST(MapMatcher, KnowsAfterwardsHowFarItMayHaveDriftedWhileItDidNotLook) {
+  const auto boxes = buzz::testing::two_rooms();
+  const VoxelMap map = seen(boxes, {{-2.0, 1.5, 1.2}, {2.0, 1.0, 1.2}, {-1.0, -1.5, 1.2}});
+  const Vec3 eye{-2.0, 1.0, 1.2};
+  FrameFix truth;
+  truth.shift = {0.10, -0.08, 0.0};
+  double off[2]{};
+  for (const bool counts : {false, true}) {
+    MapMatcher matcher;
+    matcher.match(map, eye, look(boxes, eye, 0.4, {}), Trust::kGood);
+    for (int i = 0; i < 450; ++i) {
+      const Vec3 at = eye + Vec3{0.05 * std::sin(0.7 * i), 0.0, 0.0};
+      if (counts) matcher.skip(at, Trust::kGood);
+    }
+    matcher.match(map, truth.from_map(eye), look(boxes, eye, 0.4, truth), Trust::kGood);
+    off[counts] = error_at(matcher.fix(), truth, eye);
+  }
+  EXPECT_LT(off[1], 0.05);
+  EXPECT_LT(off[1], 0.7 * off[0]) << off[0];
+}

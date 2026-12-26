@@ -1,0 +1,14 @@
+// What the sensors on the operator's chest tell the station. It comes by wire, so nothing gets lost and nobody else hears it.
+// In a file, every message is preceded by its length as 4 bytes, lowest first.
+syntax = "proto3";
+package buzz.chest;
+option optimize_for = LITE_RUNTIME;
+import "link.proto";
+
+message Chest {
+  double time_s = 1;               // by the drone's clock, which the station takes over in the dock
+  buzz.link.Vec3 position = 2;     // of the dock, by the operator's own tracker. Its frame is that of the dock at launch, and it drifts
+  float yaw = 3;                   // the way the chest faces, in the same frame
+  optional float range_m = 4;      // radio distance to the drone. Missing if it did not answer
+  bytes packed = 5;                // now and then a depth picture from the chest, packed like that of a Scan
+}

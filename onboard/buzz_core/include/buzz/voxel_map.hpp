@@ -4,6 +4,7 @@
 
 #include <array>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "buzz/frames.hpp"
@@ -65,7 +66,13 @@ class VoxelMap {
   bool known(const Cell& c) const { return inside(c) && evidence_[index(c)] != kUnknown; }
   // True if the drone would touch, or nearly touch, something with its centre here. Outside the map counts as blocked.
   bool blocked(const Cell& c) const {
-    return !inside(c) || underground(c) || (hard_[index(c)] > 0 && (!squeezing_ || !known(c) || touching(c)));
+    return !inside(c) || underground(c) || (somebody_ && near_somebody(c)) || (hard_[index(c)] > 0 && (!squeezing_ || !known(c) || touching(c)));
+  }
+  // Somebody is here, and the drone keeps this far away from them at any height. They are no part of the map: a person on it stays there for
+  // seconds after they have walked on. Nothing: nobody is, or it does not matter now.
+  void somebody_at(const std::optional<Vec3>& place, double radius_m = 0.0) {
+    somebody_ = place;
+    somebody_radius_m_ = radius_m;
   }
   // The drone started on the ground, so unseen space that low is taken for ground. Without this it plans tunnels below
   // walls when it looks for another way home. Stairs down into a cellar are fine as soon as it has seen them.
@@ -85,6 +92,8 @@ class VoxelMap {
   bool solid_between(const Cell& a, const Cell& b) const;
 
  private:
+  bool near_somebody(const Cell& c) const { return norm_xy(centre(c) - *somebody_) < somebody_radius_m_; }
+
   static constexpr std::int8_t kUnknown = -128;
   static constexpr std::int8_t kFreest = -4;
   static constexpr std::int8_t kOccupied = 5;
@@ -135,6 +144,8 @@ class VoxelMap {
   std::vector<Touch> touched_list_;
   std::uint32_t pictures_{0};
   bool squeezing_{false};
+  std::optional<Vec3> somebody_{};
+  double somebody_radius_m_{0.0};
 };
 
 }  // namespace buzz

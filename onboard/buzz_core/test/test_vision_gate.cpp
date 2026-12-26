@@ -206,3 +206,49 @@ TEST(VisionGate, IsLostAtOnceInTheDark) {
   s.run(0.6, {}, false);
   EXPECT_EQ(s.gate.trust(), Trust::kLost);
 }
+
+// Above the ledge on the operator's chest the range sensor reads 6 cm, and the drone must not lose its position there of all places.
+TEST(VisionGate, TheLedgeOfTheDockIsNotTheFloor) {
+  for (const bool docking : {true, false}) {
+    Bench s;
+    s.run(2.0, {}, true);
+    s.gate.set_docking(docking);
+    s.height = 0.058;
+    s.run(3.0, {}, true);
+    EXPECT_EQ(s.gate.trust(), docking ? Trust::kGood : Trust::kLost);
+    EXPECT_EQ(s.gate.feeding(), docking);
+    s.gate.set_docking(false);  // once it sits, or lands beside, everything is as always
+    s.height = 0.02;
+    s.run(0.2, {}, true);
+    EXPECT_EQ(s.gate.cause(), "touchdown");
+  }
+}
+
+// All there is to track in front of the chest lies on the small board, and the estimator calls itself lost while its position is still right.
+// That may only pass as long as the markers are in sight. Without them a drone that looked for its dock once flew 600 m away, sure that it stood still.
+TEST(VisionGate, WeakerVisionWillDoOnlyWhileTheMarkersAreInSight) {
+  for (const bool markers : {true, false}) {
+    Bench s;
+    s.run(2.0, {}, true);
+    s.gate.set_docking(true);
+    s.dark = true;  // the flow sensor sees nothing over the ledge
+    for (int i = 0; i < 20; ++i) {
+      if (markers) s.gate.see_marker(s.t);
+      s.run(0.1, {}, false);
+    }
+    EXPECT_EQ(s.gate.trust(), markers ? Trust::kShaky : Trust::kLost);
+    EXPECT_EQ(s.gate.feeding(), markers);
+  }
+}
+
+TEST(VisionGate, AJumpIsNoWeakVisionEvenWithMarkers) {
+  Bench s;
+  s.run(2.0, {}, true);
+  s.gate.set_docking(true);
+  s.dark = true;
+  for (int i = 1; i <= 12; ++i) {
+    s.gate.see_marker(s.t);
+    s.run(0.05, {{0.1 * i, 0.0, 0.0}, {}}, false);
+  }
+  EXPECT_EQ(s.gate.trust(), Trust::kLost);
+}

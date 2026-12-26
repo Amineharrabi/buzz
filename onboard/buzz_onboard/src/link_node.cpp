@@ -10,6 +10,7 @@
 #include <zlib.h>
 
 #include <buzz_msgs/msg/flight_status.hpp>
+#include <buzz_msgs/msg/operator.hpp>
 #include <buzz_msgs/msg/pilot_request.hpp>
 #include <buzz_msgs/msg/scan.hpp>
 #include <rclcpp/rclcpp.hpp>
@@ -22,6 +23,7 @@ namespace {
 using FlightStatus = buzz_msgs::msg::FlightStatus;
 using PilotRequest = buzz_msgs::msg::PilotRequest;
 using ScanMsg = buzz_msgs::msg::Scan;
+using OperatorMsg = buzz_msgs::msg::Operator;
 
 constexpr double kStatusPeriodS = 0.5;
 
@@ -31,6 +33,19 @@ std::string framed(const std::string& message) {
   std::string out;
   for (int shift = 0; shift < 32; shift += 8) out.push_back(static_cast<char>((n >> shift) & 0xFFU));
   return out + message;
+}
+
+OperatorMsg to_ros(const buzz::link::Operator& in) {
+  OperatorMsg msg;
+  msg.time_s = in.time_s();
+  msg.position = {in.position().x(), in.position().y(), in.position().z()};
+  msg.yaw = in.yaw();
+  msg.velocity = {in.velocity().x(), in.velocity().y(), in.velocity().z()};
+  msg.sigma_m = in.sigma_m();
+  msg.standing = in.standing();
+  msg.first_step = in.first_step();
+  for (const auto& step : in.steps()) msg.steps.insert(msg.steps.end(), {step.x(), step.y(), step.z()});
+  return msg;
 }
 
 // Neighbouring pixels are alike, so the steps between them pack to about 0.9 kB: a picture then fits into one packet.
@@ -51,6 +66,7 @@ class LinkNode : public rclcpp::Node {
   LinkNode()
       : Node("link"),
         request_pub_(create_publisher<PilotRequest>("/onboard/request", 5)),
+        operator_pub_(create_publisher<OperatorMsg>("/onboard/operator", 5)),
         radio_(static_cast<std::uint16_t>(declare_parameter("port", 5600)), start_, load_config(), [this](const std::string& packet) { return on_station(packet); }) {
     const auto record = declare_parameter<std::string>("record", "");
     if (!record.empty()) record_.open(record, std::ios::binary);
@@ -75,8 +91,13 @@ class LinkNode : public rclcpp::Node {
     msg.kind = in.has_request() ? static_cast<std::uint8_t>(request.kind()) : PilotRequest::HEARTBEAT;
     msg.goal = {request.goal().x(), request.goal().y(), request.goal().z()};
     msg.yaw = request.has_yaw() ? static_cast<double>(request.yaw()) : std::numeric_limits<double>::quiet_NaN();
+    std::optional<OperatorMsg> where;
+    if (in.has_operator_()) where = to_ros(in.operator_());
     const auto& have = in.have();
-    return buzz_onboard::Heard{{have.next(), have.beyond(), have.station(), have.drone()}, [this, msg] { request_pub_->publish(msg); }};
+    return buzz_onboard::Heard{{have.next(), have.beyond(), have.station(), have.drone()}, [this, msg, where] {
+      request_pub_->publish(msg);
+      if (where) operator_pub_->publish(*where);
+    }};
   }
 
   void on_scan(const ScanMsg& msg) {
@@ -103,7 +124,7 @@ class LinkNode : public rclcpp::Node {
   }
 
   void on_status(const FlightStatus& msg) {
-    const std::string now = msg.phase + msg.goal_result + msg.trust + msg.home_cause + std::to_string(msg.request_id);
+    const std::string now = msg.phase + msg.goal_result + msg.trust + msg.home_cause + msg.dock_phase + std::to_string(msg.request_id);
     if (now == last_ && msg.time_s - last_s_ < kStatusPeriodS) return;
     last_ = now;
     last_s_ = msg.time_s;
@@ -124,6 +145,8 @@ class LinkNode : public rclcpp::Node {
     status.set_charge(static_cast<float>(msg.charge));
     status.set_seconds_left(static_cast<float>(msg.seconds_left));
     status.set_way_home_m(static_cast<float>(msg.way_home_m));
+    status.set_next_step(msg.next_step);
+    status.set_dock_phase(msg.dock_phase);
     radio_.set_status(record(out));
   }
 
@@ -136,6 +159,7 @@ class LinkNode : public rclcpp::Node {
 
   const std::uint32_t start_{std::random_device{}() | 1U};  // see interfaces/link.proto. Never 0
   rclcpp::Publisher<PilotRequest>::SharedPtr request_pub_;
+  rclcpp::Publisher<OperatorMsg>::SharedPtr operator_pub_;
   buzz_onboard::RadioPort radio_;
   std::ofstream record_;
   std::string last_;

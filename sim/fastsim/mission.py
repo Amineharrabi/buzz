@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import math
 import time
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 import link_pb2
@@ -16,16 +16,18 @@ import numpy as np
 from buzz_fast import Boxes, Pilot
 
 from sim.airframes.spec import Airframe
-from sim.fastsim.airwaves import Airwaves, pack
-from sim.fastsim.drone import LOST, FastDrone
+from sim.fastsim.airwaves import Airwaves
+from sim.fastsim.drone import LOST, DroneModel, FastDrone, Reference
 from sim.link.channel import ChannelConfig
+from sim.person.chest import pack
 from sim.sensors.battery import Battery
 from sim.sensors.corruption import DepthModel, corrupt_ranges
 from sim.worldgen.scene import Scene, rotation
 from sim.worldgen.rubble import RubbleFinder
 from station.commander import Commander, Kind, Request
+from station.exploring.scout import Scout, ScoutConfig
 from station.link import to_scan
-from station.mapping.mapper import Mapper
+from station.mapping.mapper import Mapper, MapperConfig
 from station.mapping.scan import Camera, pixel_rays
 
 STEP_S = 0.05
@@ -54,7 +56,21 @@ class Plan:
     kbit: float = 1000.0         # what the radio carries per second
     delay_s: float = 0.02        # how long a packet takes at least
     loss: float = 0.0            # share of transmissions lost to interference
+    person: str = ""             # what the operator does, see sim/person/walk.py. Without one the drone starts on the floor
+    air: float | None = None     # pushes the drone towards their chest, as a share of its weight. None: drawn from 0 to 5%
+    light: str = ""              # one of LIGHT instead of the building's own light and dust, to compare the same building under other conditions
     noise_seed: int = 0
+
+
+LIGHT = {"clear": (0.35, 0.0), "dark": (0.012, 0.0), "dusty": (0.35, 0.2)}  # brightness and dust, as in sim/worldgen/params.py
+
+
+def in_light(scene: Scene, light: str) -> Scene:
+    """The same building in other light or air. Its own if light is empty."""
+    if not light:
+        return scene
+    ambient, dust = LIGHT[light]
+    return replace(scene, ambient=ambient, dust=dust, smoke=scene.smoke if dust else [], rooms=[replace(r, lamp=0.0 if light == "dark" else max(r.lamp, 0.5)) for r in scene.rooms])
 
 
 @dataclass
@@ -90,10 +106,15 @@ class Outcome:
     scans_missing: int = 0       # on the map, in the end
     cells_different: int = 0     # from the map without any trouble on the radio. Only worked out after a dropout
     kbit_s: float = 0.0          # both ways together, on average in flight
+    # Only with an operator. How the drone met them and docked is worked out in eval/dock_report.py.
+    air: float = 0.0             # what pushed it towards their chest, as a share of its weight
+    dock_reason: str = ""        # why it last broke off a docking
+    operator_off_m: float = 0.0  # where the drone was told that they are, against the truth, in 95% of the time
     notes: list[str] = field(default_factory=list)
 
     @property
     def returned(self) -> bool:
+        """To the place where it took off. With an operator it is eval/missions.py that says so."""
         return self.phase == "done" and self.missed_home_m < 1.0
 
     def as_dict(self) -> dict[str, Any]:
@@ -102,21 +123,21 @@ class Outcome:
 
 class Mission:
     def __init__(self, scene: Scene, frame: Airframe, plan: Plan) -> None:
-        self.scene, self.plan = scene, plan
+        self.scene = scene = in_light(scene, plan.light)
+        self.plan, self.frame = plan, frame
         self.rng = np.random.default_rng([scene.seed, plan.noise_seed])
         solids = [*scene.solids, scene.ground()]
         kinds = {"glass": 1, "mirror": 2}
         self.boxes = Boxes(np.array([s.centre for s in solids]), np.array([s.size for s in solids]) / 2, np.array([rotation(s.rpy) for s in solids]),
                            [kinds.get(s.material, 0) for s in solids])
-        self.pilot = Pilot(WIDTH, HEIGHT, Camera().hfov, DepthModel().max_range, 1 / STEP_S)
-        start = np.array(scene.start)
-        self.floor_z = float(start[2]) - self._below(start + [0, 0, 0.5]) + 0.5
-        start[2] = self.floor_z + 0.03
-        self.drone = FastDrone(start.copy(), scene.start_yaw, scene.dust > 0, scene.ambient < 0.15, self.rng)
-        self.start = start
+        self.pilot = Pilot(WIDTH, HEIGHT, Camera().hfov, DepthModel().max_range, 1 / STEP_S, self._dock_height(), frame.geometry.outer_width_m,
+                           frame.power.battery_wh * 3600, frame.hover_power_w + 1.6)  # and what the first guess has on top
+        self.start, self.start_yaw = self._start()
+        self.drone = FastDrone(self.start.copy(), self.start_yaw, scene.dust > 0, scene.ambient < 0.15, self.rng, DroneModel(hull_m=frame.geometry.outer_width_m / 2 + 0.005))
         self.battery = Battery(frame, plan.charge, self.rng)
         self.hover_rad_s, self.reserve = frame.hover_speed_rad_s, 1 - frame.power.usable_fraction
-        self.commander = Commander(Mapper())
+        wider = (frame.geometry.outer_width_m - 0.10) / 2  # than the drone that the station's settings are for
+        self.commander = Commander(Mapper(MapperConfig.from_dock(self._dock_height())), Scout(ScoutConfig(clearance_m=ScoutConfig.clearance_m + wider)))
         self.camera = Camera(width=WIDTH, height=HEIGHT)
         pixels = pixel_rays(self.camera)
         self.length = np.linalg.norm(pixels, axis=1)
@@ -132,6 +153,15 @@ class Mission:
         self.now = 0.0
         self.out = Outcome(scene.seed, plan)
         self.think_s = 0.0
+
+    def _dock_height(self) -> float:
+        return 0.0
+
+    def _start(self) -> tuple[np.ndarray, float]:
+        """On the floor below the dock."""
+        start = np.array(self.scene.start)
+        start[2] += 0.5 - self._below(start + [0, 0, 0.5]) + 0.03
+        return start, self.scene.start_yaw
 
     def run(self) -> Outcome:
         started = time.perf_counter()
@@ -157,15 +187,14 @@ class Mission:
         self.now = now
         d = self.drone
         below = self._below(d.position)
-        on_ground = below <= d.model.rest_m + 0.01
+        on_ground = self._on_ground(below)
         reach = DARK_REACH_M if d.dark and self.pilot.lamp < 0.1 else FLOOR_REACH_M
         flow_works = below <= reach
         d.change_trust(STEP_S)
         reference = self.pilot.update(now, tuple(d.believed), tuple(d.believed_velocity), d.believed_yaw, d.trust, flow_works, on_ground)
         before = d.velocity
         if self.pilot.flying or (self.pilot.landing and not on_ground):
-            wanted = d.steer(STEP_S, reference, self.pilot.landing, False)
-            d.move(STEP_S, self._free_step(wanted), flow_works)
+            self._travel(reference, flow_works)
         rising = max(0.2, 1 + float(d.velocity[2] - before[2]) / STEP_S / 9.81)
         turning = self.hover_rad_s * math.sqrt(rising) if self.pilot.flying or not on_ground else 0.0
         self.battery.step(STEP_S, [turning] * 4, self.pilot.lamp)
@@ -174,6 +203,12 @@ class Mission:
             self.pilot.see_battery(now, shown.voltage * shown.current, shown.charge)
         if not self.trail or np.linalg.norm(d.position - self.trail[-1]) > 0.1:
             self.trail.append(d.position.copy())
+
+    def _on_ground(self, below: float) -> bool:
+        return below <= self.drone.model.rest_m + 0.01
+
+    def _travel(self, reference: Reference, flow_works: bool) -> None:
+        self.drone.move(STEP_S, self._free_step(self.drone.steer(STEP_S, reference, self.pilot.landing, False)), flow_works)
 
     def _free_step(self, wanted: np.ndarray) -> np.ndarray:
         """The part of a step that no wall stops. The guards slide along whatever they touch."""
@@ -189,27 +224,36 @@ class Mission:
             else:
                 d.velocity[k] = 0.0
         if not self.pilot.landing and self.pilot.phase not in ("arming", "climbing"):
-            if self.now - self.touched_s > TOUCH_APART_S:
-                self.out.touches += 1
-                self.out.notes.append(f"touch at {self.now:.0f} s, {self.pilot.phase}")
-            self.touched_s = self.now
+            self._touch()
         return step
+
+    def _touch(self) -> None:
+        if self.now - self.touched_s > TOUCH_APART_S:
+            self.out.touches += 1
+            self.out.notes.append(f"touch at {self.now:.0f} s, {self.pilot.phase}")
+        self.touched_s = self.now
 
     def _fits(self, place: np.ndarray, hull: float) -> bool:
         flat = self.pilot.landing or self.pilot.phase in ("arming", "climbing")
-        room = self.boxes.distance(tuple(place))
+        room = self._room(place)
         # After it has nearly landed, the drone may be closer to something than it can fly. It can always move away from that.
-        return room >= (0.025 if flat else hull) or room > self.boxes.distance(tuple(self.drone.position))
+        return room >= (0.025 if flat else hull) or room > self._room(self.drone.position)
+
+    def _room(self, place: np.ndarray) -> float:
+        return self.boxes.distance(tuple(place))
 
     def _below(self, place: np.ndarray) -> float:
-        return float(self.boxes.ranges(tuple(place), np.array([[0.0, 0.0, -1.0]]), 20.0, 0.2)[0])
+        return float(self._ranges(place, np.array([[0.0, 0.0, -1.0]]), 20.0, 0.2)[0])
+
+    def _ranges(self, eye: np.ndarray, look: np.ndarray, most: float, glass_angle: float) -> np.ndarray:
+        return self.boxes.ranges(tuple(eye), look, most, glass_angle)
 
     def _see(self, now: float) -> None:
         d = self.drone
         c, s = math.cos(d.yaw), math.sin(d.yaw)
         turn = np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
         eye, look, model = d.position + turn @ np.array(self.camera.mount), self.rays @ turn.T, DepthModel()
-        true = self.boxes.ranges(tuple(eye), look, model.max_range, model.glass_angle)
+        true = self._ranges(eye, look, model.max_range, model.glass_angle)
         depth = corrupt_ranges(self.scene, eye, look, true, model, self.rng) / self.length
         flying = self.pilot.flying and self.pilot.phase not in ("arming", "done")
         scan = self.pilot.see(now, depth.astype(np.float32).reshape(HEIGHT, WIDTH), tuple(d.believed), d.believed_yaw, flying, d.trust)
@@ -231,16 +275,16 @@ class Mission:
     def _tell(self, now: float) -> None:
         """The drone's status, at once if something changed, as in link_node.cpp."""
         p, b = self.pilot, self.drone.believed
-        news = f"{p.phase} {p.goal_result} {p.home_cause} {self.request_id}"
+        news = f"{p.phase} {p.goal_result} {p.home_cause} {p.dock_phase} {self.request_id}"
         if news == self.told and now - self.told_s < STATUS_S:
             return
         self.told, self.told_s = news, now
         status = link_pb2.Status(time_s=now, phase=p.phase, goal_result=p.goal_result, home_cause=p.home_cause, request_id=self.request_id,
-                                 accepted=self.accepted, seconds_left=p.seconds_left, way_home_m=p.way_home_m)
+                                 accepted=self.accepted, seconds_left=p.seconds_left, way_home_m=p.way_home_m, next_step=p.next_step, yaw=self.drone.believed_yaw)
         status.position.x, status.position.y, status.position.z = b.tolist()
         self.air.tell(status)
 
-    def _hear(self, request: Request | None) -> None:
+    def _hear(self, request: Request | None, operator: Any = None) -> None:
         """What pilot_node.cpp does with every packet from the station."""
         self.pilot.hear_station(self.now)
         if request is None or request.id <= self.request_id:
@@ -338,6 +382,6 @@ class Mission:
         out.kbit_s = round(sum(c.bytes_on_air for c in counts) * 8 / 1000 / now, 1)
 
     def _as_believed(self, place: np.ndarray) -> np.ndarray:
-        c, s = math.cos(-self.scene.start_yaw), math.sin(-self.scene.start_yaw)
+        c, s = math.cos(-self.start_yaw), math.sin(-self.start_yaw)
         x, y, z = place - self.start
         return np.array([c * x - s * y, s * x + c * y, z])

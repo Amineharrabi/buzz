@@ -37,12 +37,13 @@ bool VisionGate::disagrees(const VisionEstimate& estimate, bool good, const Flow
   return quick > kMaxDisagreementM || slow > kMaxSlideM;
 }
 
-// Before takeoff vision must work on the floor too. After landing it only makes the position wander.
+// Before takeoff vision must work on the floor too. After landing it only makes the position wander. The ledge of the dock is 7 cm below the
+// drone while it waits above it, and the drone needs its position there more than anywhere else.
 bool VisionGate::touched_down(double now_s, const FlowWitness& flow) {
   constexpr double kFlyingM = 0.5, kReadyAgainS = 5.0;
   const double height = flow.height(now_s);
   if (height > kFlyingM) flown_ = true;
-  if (height <= 0.0 || height > kFloorM) down_since_s_ = -1.0;
+  if (docking_ || height <= 0.0 || height > kFloorM) down_since_s_ = -1.0;
   else if (down_since_s_ < 0.0) down_since_s_ = now_s;
   if (down_since_s_ >= 0.0 && now_s - down_since_s_ > kReadyAgainS) flown_ = false;
   return flown_ && down_since_s_ >= 0.0;
@@ -75,18 +76,22 @@ void VisionGate::update_coasting(double now_s, const FlowWitness& flow) {
 
 std::optional<VisionOutput> VisionGate::on_estimate(const VisionEstimate& estimate, const PoseHistory& autopilot, const FlowWitness& flow) {
   // The autopilot may not have used an old picture at all, so it never counts as more than weak.
-  const bool any = estimate.matched_enough || estimate.barely_matched, old = estimate.age_s > kTooOldS;
-  TrackingInput input{estimate.matched_enough && !old, any, 0.0, false, false};
+  const bool old = estimate.age_s > kTooOldS;
+  TrackingInput input{estimate.matched_enough && !old, estimate.matched_enough || estimate.barely_matched, 0.0, false, false};
   if (last_) {
     const double dt = estimate.time_s - last_->time_s;
     const Vec3 v = last_->velocity;
     const Vec3 predicted = last_->pose.position + Vec3{v.x * dt, v.y * dt, v.z * dt};
     input.position_jump_m = jump_m_ = norm(estimate.pose.position - predicted);
+    // In front of the chest everything there is to track lies on the board, a small part of the picture. The estimator then calls itself lost although
+    // it is still right to the centimetre. The markers tell at once if it is not.
+    if (guided(estimate.time_s) && feeding_ && jump_m_ < kSmoothM) input.barely_matched = true;
   }
   if (!is_finite(estimate.pose.position) || !is_finite(estimate.velocity)) return std::nullopt;  // silence will be noticed
   const std::optional<VisionEstimate> before = last_;
   last_ = estimate;
-  input.disagrees = disagrees(estimate, input.matched_enough, flow);
+  // Over the ledge the flow sensor sees a dock that moves with the operator, and for a moment half of it and half of the floor.
+  input.disagrees = disagrees(estimate, input.matched_enough, flow) && !guided(estimate.time_s);
   input.on_floor = touched_down(estimate.time_s, flow);
   const bool trusted = !vision_lost();
   monitor_.on_estimate(estimate.time_s, input);

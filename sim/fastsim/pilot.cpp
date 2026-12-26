@@ -165,7 +165,10 @@ Three three(const buzz::Vec3& v) { return {v.x, v.y, v.z}; }
 class Pilot {
  public:
   // The real pilot is called 65 times a second, this one steps_per_s times. The path search gets as much done.
-  Pilot(int width, int height, double hfov, double range, double steps_per_s) : navigator_(config(steps_per_s)) {
+  // dock_height: of the dock it starts from, above the floor. 0 if it starts on the floor.
+  // drone_width, battery_j, hover_w: all settings are for the 10 cm drone. A wider one keeps so much more distance, and its dock sits further from the chest.
+  Pilot(int width, int height, double hfov, double range, double steps_per_s, double dock_height, double drone_width, double battery_j, double hover_w)
+      : navigator_(config(steps_per_s, dock_height, drone_width, battery_j, hover_w), map(drone_width)) {
     camera_.width = width;
     camera_.height = height;
     camera_.hfov = hfov;
@@ -205,12 +208,24 @@ class Pilot {
     command_ = navigator_.update(s, static_cast<buzz::Trust>(trust));
     offboard_ = offboard_ || command_.request_offboard;
     armed_ = armed_ || command_.request_arm;
-    if (command_.request_land && on_ground) armed_ = false;
+    if ((command_.request_land && on_ground) || command_.request_stop) armed_ = false;
     return {three(command_.reference.position), three(command_.reference.velocity), command_.reference.yaw};
   }
 
-  static buzz::NavConfig config(double steps_per_s) {
+  static double wider(double drone_width) { return (drone_width - 0.10) / 2.0; }
+  static buzz::MapConfig map(double drone_width) {
+    buzz::MapConfig c;
+    c.hard_radius += wider(drone_width);
+    c.soft_radius += wider(drone_width);
+    return c;
+  }
+  static buzz::NavConfig config(double steps_per_s, double dock_height, double drone_width, double battery_j, double hover_w) {
     buzz::NavConfig c;
+    c.energy.capacity_j = battery_j;
+    c.energy.assumed_power_w = hover_w;
+    c.meeting.body_radius_m += wider(drone_width);
+    for (auto& marker : c.docking.estimate.markers) marker.place.x -= wider(drone_width);
+    c.dock_height_m = dock_height;
     c.search_per_step = static_cast<int>(c.search_per_step * 65.0 / steps_per_s);
     return c;
   }
@@ -248,7 +263,8 @@ PYBIND11_MODULE(buzz_fast, m) {
       .def_property_readonly("goodbye_s", &buzz::Outbox::goodbye_s)
       .def_property_readonly("missing", &buzz::Outbox::missing);
   py::class_<Pilot>(m, "Pilot")
-      .def(py::init<int, int, double, double, double>(), py::arg("width"), py::arg("height"), py::arg("hfov"), py::arg("range"), py::arg("steps_per_s"))
+      .def(py::init<int, int, double, double, double, double, double, double, double>(), py::arg("width"), py::arg("height"), py::arg("hfov"), py::arg("range"), py::arg("steps_per_s"),
+           py::arg("dock_height") = 0.0, py::arg("drone_width") = 0.10, py::arg("battery_j") = 12600.0, py::arg("hover_w") = 27.0)
       .def("see", &Pilot::see, py::arg("time_s"), py::arg("depth"), py::arg("position"), py::arg("yaw"), py::arg("share"), py::arg("trust"))
       .def("update", &Pilot::update, py::arg("time_s"), py::arg("position"), py::arg("velocity"), py::arg("yaw"), py::arg("trust"), py::arg("flow_works"), py::arg("on_ground"))
       .def("launch", [](Pilot& p) { return p.navigator_.launch(); })
@@ -257,6 +273,19 @@ PYBIND11_MODULE(buzz_fast, m) {
       .def("resume", [](Pilot& p) { return p.navigator_.resume(); })
       .def("land", [](Pilot& p) { return p.navigator_.land(); })
       .def("hear_station", [](Pilot& p, double t) { p.navigator_.hear_station(t); })
+      .def("see_operator", [](Pilot& p, double t, const Three& place, double yaw, const Three& velocity, double sigma_m, bool standing) {
+        p.navigator_.see_operator({t, vec(place), yaw, vec(velocity), sigma_m, standing});
+      }, py::arg("time_s"), py::arg("place"), py::arg("yaw"), py::arg("velocity"), py::arg("sigma_m"), py::arg("standing"))
+      .def("see_step", [](Pilot& p, std::uint32_t number, const Three& place) { return p.navigator_.see_step(number, vec(place)); }, py::arg("number"), py::arg("place"))
+      // A marker of the dock. The drone was at position, with that yaw, when the picture was taken.
+      .def("see_marker", [](Pilot& p, double t, int id, const Three& seen, double facing, const Three& position, double yaw) {
+        buzz::VehicleState s;
+        s.time_s = t;
+        s.position = vec(position);
+        s.yaw = yaw;
+        s.estimate_valid = true;
+        p.navigator_.see_marker({t, id, vec(seen), buzz::from_yaw(facing)}, s);
+      }, py::arg("time_s"), py::arg("id"), py::arg("seen"), py::arg("facing"), py::arg("position"), py::arg("yaw"))
       .def("see_battery", [](Pilot& p, double t, double watts, double charge) { p.navigator_.see_battery(t, watts, charge); })
       .def("see_brightness", [](Pilot& p, double b) { p.navigator_.see_brightness(b); })
       .def_property_readonly("phase", [](const Pilot& p) { return std::string(buzz::to_string(p.navigator_.phase())); })
@@ -265,6 +294,11 @@ PYBIND11_MODULE(buzz_fast, m) {
       .def_property_readonly("reason", [](const Pilot& p) { return std::string(p.command_.reason); })
       .def_property_readonly("landing", [](const Pilot& p) { return p.command_.request_land; })
       .def_property_readonly("flying", [](const Pilot& p) { return p.armed_ && p.command_.stream_setpoint; })
+      .def_property_readonly("next_step", [](const Pilot& p) { return p.navigator_.next_step(); })
+      .def_property_readonly("docked", [](const Pilot& p) { return p.navigator_.docked(); })
+      .def_property_readonly("dock_phase", [](const Pilot& p) { return std::string(buzz::to_string(p.navigator_.dock_phase())); })
+      .def_property_readonly("dock_tries", [](const Pilot& p) { return p.navigator_.docking().tries(); })
+      .def_property_readonly("dock_reason", [](const Pilot& p) { return std::string(p.navigator_.docking().reason()); })
       .def_property_readonly("lamp", [](const Pilot& p) { return p.command_.lamp; })
       .def_property_readonly("way_home_m", [](const Pilot& p) { return p.navigator_.way_home_m(); })
       .def_property_readonly("seconds_left", [](const Pilot& p) { return p.navigator_.seconds_left(); })

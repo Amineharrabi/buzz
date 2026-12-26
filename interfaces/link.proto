@@ -35,6 +35,8 @@ message Status {
   float charge = 11;      // of the battery, 0 to 1
   float seconds_left = 12;  // it could still hover here before it has to go home
   float way_home_m = 13;
+  uint32 next_step = 14;    // the number of the next of the operator's steps that the drone needs
+  string dock_phase = 15;   // see DockPhase in onboard/buzz_core/include/buzz/docking.hpp
 }
 
 // What the station asks for. The drone may refuse, and always decides itself how to stay safe.
@@ -61,10 +63,23 @@ message Have {
   uint32 drone = 4;    // the drone's number, see ToStation, that this is about. 0 if the station has not heard the drone yet
 }
 
+// Where the operator is, so the drone finds them when they have walked on. In the drone's own frame, like the scans.
+message Operator {
+  double time_s = 1;         // when it was true, by the drone's clock
+  Vec3 position = 2;         // of the empty dock on their chest: the centre of a drone that sits in it
+  float yaw = 3;             // the way the chest faces
+  Vec3 velocity = 4;
+  float sigma_m = 5;         // how far off the position may be, typically
+  bool standing = 6;         // still for at least 1.5 s
+  uint32 first_step = 7;     // the number of the first of the steps: the one the drone asked for in its status, or an earlier one if places it has were corrected since
+  repeated Vec3 steps = 8;   // places they walked through, every 0.5 m, oldest first. Few in one packet, the rest follows
+}
+
 // Any of these tells the drone that the station is there. Without one for 8 s it comes home.
 message ToDrone {
   Request request = 1;  // repeated until the drone's status answers it
   Have have = 2;
+  Operator operator = 3;  // missing if nobody knows where the operator is
 }
 
 message ToStation {

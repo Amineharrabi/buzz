@@ -5,12 +5,13 @@ from __future__ import annotations
 import csv
 import json
 import math
-from dataclasses import asdict, dataclass
+from collections.abc import Sequence
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import numpy as np
 
-from sim.worldgen.scene import Scene
+from sim.worldgen.scene import Scene, Solid
 from sim.worldgen.voxels import distance_to, half_extent
 
 HULL = np.array([0.10, 0.10, 0.035])  # outer size of the 10 cm airframe
@@ -65,12 +66,12 @@ def _hull_points() -> np.ndarray:
     return np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
 
 
-def closest_approach(scene: Scene, position: np.ndarray, q: np.ndarray) -> tuple[float, str]:
+def closest_approach(solids: Sequence[Solid], position: np.ndarray, q: np.ndarray) -> tuple[float, str]:
     """Smallest gap between the drone's hull and anything solid, and what it was. Zero means contact."""
     hull, turn = _hull_points(), _matrices(q)
     radius = float(np.linalg.norm(HULL / 2))
     best, name = math.inf, ""
-    for solid in scene.solids:
+    for solid in solids:
         box = np.linalg.norm(np.maximum(np.abs(position - np.array(solid.centre)) - half_extent(solid), 0), axis=1)
         near = np.flatnonzero(box < min(best, 1.0) + radius)
         if near.size == 0:
@@ -147,7 +148,17 @@ def way_flown(t: np.ndarray, p: np.ndarray, start_s: float, end_s: float) -> flo
     return float(np.linalg.norm(np.diff(places, axis=0), axis=1).sum())
 
 
-def judge(folder: Path, scene: Scene | None, goals: list[tuple[float, float, float]], expect_home: bool = True, may_back_out: bool = False) -> FlightResult:
+@dataclass(frozen=True)
+class Home:
+    """Where the drone has to come down, and with which last words it may do so although it did not get what it came for."""
+
+    place: tuple[float, float] | None = None    # in the world, None: where it started
+    called: str = "the start"
+    within_m: float | None = None               # None: the usual limit, which allows for drift
+    excuses: tuple[str, ...] = field(default=())
+
+
+def judge(folder: Path, scene: Scene | None, goals: list[tuple[float, float, float]], expect_home: bool = True, may_back_out: bool = False, home: Home = Home()) -> FlightResult:
     """Goals are in the drone's frame. They must be reached for real, not only in the drone's opinion."""
     events = [json.loads(line) for line in (folder / "events.jsonl").read_text(encoding="utf-8").splitlines() if line]
     t, p, q = read_truth(folder / "truth.csv")
@@ -158,7 +169,8 @@ def judge(folder: Path, scene: Scene | None, goals: list[tuple[float, float, flo
     reasons = [str(e["reason"]) for e in events if e["reason"]]
     # With nothing left to navigate by, landing on the spot is the right thing to do. Any other early end is a failure.
     landed_blind = not expect_home and phases[-1] == "aborted" and reasons[-1:] == [NO_POSITION]
-    if phases[-1] != "done" and not landed_blind:
+    excused = phases[-1] == "aborted" and reasons[-1:] != [] and reasons[-1] in home.excuses
+    if phases[-1] != "done" and not landed_blind and not excused:
         failures.append(f"the flight ended as {phases[-1]}: {reasons[-1] if reasons else 'no reason logged'}")
     took_off = next((float(e["time_s"]) for e in events if e["phase"] == "climbing"), t[-1])
     airborne = next((float(e["time_s"]) for e in events if e["phase"] == "idle"), t[-1])
@@ -180,7 +192,7 @@ def judge(folder: Path, scene: Scene | None, goals: list[tuple[float, float, flo
         failures.append(f"stopped {max(off):.2f} m from a goal")
 
     flying = (t >= airborne) & (t <= landing)
-    closest, what = closest_approach(scene, p[flying][::2], q[flying][::2]) if scene and flying.any() else (math.inf, "")
+    closest, what = closest_approach(scene.solids, p[flying][::2], q[flying][::2]) if scene and flying.any() else (math.inf, "")
     if closest <= 0.001:
         failures.append(f"touched a {what}")
     unseen = unseen_share(t[flying], p[flying], yaw_of(q[flying])) if flying.any() else 0.0
@@ -188,9 +200,9 @@ def judge(folder: Path, scene: Scene | None, goals: list[tuple[float, float, flo
         failures.append(f"flew {100 * unseen:.0f}% of the way without looking there")
     in_air = track["time_s"] >= took_off
     drift = measure_drift(t, p, yaw_of(q), track["time_s"][in_air], est_p[in_air], track["yaw"][in_air])
-    from_start = float(np.linalg.norm(p[-1, :2] - p[0, :2]))
-    if expect_home and not landed_home(from_start, drift.travelled_m):
-        failures.append(f"landed {from_start:.2f} m from the start")
+    from_start = float(np.linalg.norm(p[-1, :2] - (p[0, :2] if home.place is None else np.array(home.place))))
+    if expect_home and not (landed_home(from_start, drift.travelled_m) if home.within_m is None else from_start <= home.within_m):
+        failures.append(f"landed {from_start:.2f} m from {home.called}")
     seen = {x for x, airborne_now in zip(trust, track["time_s"] >= airborne) if airborne_now}
     worst = next((x for x in ("lost", "shaky", "good") if x in seen), "none")
     result = FlightResult(not failures, failures, len(goals), len(reached_at), errors, round(closest, 3), what, round(from_start, 3),

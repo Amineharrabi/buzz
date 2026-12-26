@@ -660,3 +660,38 @@ On a quiet computer, 21 of the 25 flights passed at the first try and none was v
 - **The map can be shifted.** In go-04 and go-10-up1 only 85% and 88% of the walls were within 15 cm, instead of 90%: the drone had drifted by 15 to 20 cm along a wall before it saw anything to line up with. The rooms had the
   right shape. The same flights gave 91 to 100% in the 15 other tries since M3. The limit stays as it is. Correcting old scans as well, once the drone is back at a place it knows, would remove this.
 - **It flies too close to some things:** 1.1 cm from the edge of a floor slab on the way upstairs, and 1.9 cm from a pane of glass. Nothing was touched. Its position may be off by more than that.
+
+## D67. One frame for drone and operator, from the dock on
+As long as the drone sits in the dock, both move as one. Every status in that time lines their frames up again, so they start from the same place at the moment of takeoff. After that, the operator's own tracker drifts, and two things
+correct it: radio ranges to the drone, and their depth pictures laid over the drone's map. The station sends the drone the operator's place with an honest error, and the drone looks for the dock only while that is below 0.6 m.
+
+## D68. The dock: a funnel, five small markers, and specks
+The first version followed the published numbers and failed in the full simulator. What changed, each after looking through the drone's own camera at the moment it failed:
+
+| Seen | Change |
+|---|---|
+| Vision had nothing to hold on to in front of a white board and a smooth chest | Black specks printed around the markers, and a vest with pockets and straps on the simulated operator |
+| A slip of 3 cm to the side, and both small markers were out of the picture | Five small markers in a row instead of two |
+| The drone sat 3 cm off, towards the chest, the only side without a guide | Guides on all four sides |
+| The lamp at full power 10 cm in front of the board blinded the cameras. In dust it switched itself off, and the board vanished in the haze | While docking, the lamp follows the distance and not the brightness |
+
+## D69. What the drone may believe in front of a chest
+- **Vision that calls itself lost may still be right.** The markers cover a small part of the picture, and the estimator then reports too few matches although it is right to the centimetre. That passes as weak vision, but
+  **only while markers are in sight**. The first version of this rule also held while the drone was still searching for them, and in one trial it flew 600 m away, sure that it stood still.
+- **A gap of 0.7 s without vision** no longer ends an approach if the markers are in sight. Going down takes 0.3 s.
+- **A dock that seems to jump by a few centimetres** is mostly the drone's own position being corrected. Somebody who walks is recognised by their speed.
+
+## D70. A drone that starts from a chest never stands still
+Up to M5 the drone measured the offset of its gyro on the floor before takeoff. On a swaying operator that never works, and with the setting for a known offset the heading was 5 degrees off after a flight. Now vision works the offset out in flight,
+with the loose setting that D58 had already tried: 0 to 1 degree in most flights.
+
+The station had the same blind spot. It took the takeoff point for the ground, so its floor plans were cut 1.4 m too high, every room was drawn as one obstacle, and the drone explored little. No test of the fast tier had noticed, because they only looked
+at the docking. The station is now told the height of the dock, to within 0.3 m.
+
+## D71. What counts as met, docked and touched
+Both tiers use the same judge (`eval/dock_report.py`), and only the truth from the simulator:
+
+- **Docked:** seated, and within 2 cm of the middle both when it came down between the guides and in the end. The 90% count standing trials with working radio and cameras. Trials that are void every time count as not docked.
+- **Met:** within 1.5 m of the dock while the operator walked and the drone was on its way home. More than 3 m away for more than 5 s after that means it has lost them again.
+- **Touched:** any contact with the operator's body or the board. Ledge and guides are meant to be touched while it seats itself.
+- A flight in which nobody walked, or the drone never came near, proves nothing about meeting, and says so.

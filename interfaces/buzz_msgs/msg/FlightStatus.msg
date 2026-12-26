@@ -10,6 +10,8 @@ bool accepted              # and the answer
 float64 charge             # of the battery, 0 to 1
 float64 seconds_left       # it could still hover here before it has to go home
 float64 way_home_m
+uint32 next_step           # the number of the next step of the operator that the drone needs, see Operator.msg
+string dock_phase          # see DockPhase in onboard/buzz_core/include/buzz/docking.hpp
 float64[3] position
 float64[3] target
 float64 yaw

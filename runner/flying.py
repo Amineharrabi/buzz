@@ -21,6 +21,7 @@ from runner.turns import Turns
 FROZEN_S = 12.0        # simulator truth is written 50 times a second, so this much silence means it has stopped
 START_LIMIT_S = 75.0   # time to reach the first hover
 MAX_ATTEMPTS = 3       # a frozen simulator or an overloaded computer says nothing about the drone, so the flight is repeated
+WORN = ("--profile", "operator")  # of the sensors on the operator's chest, in compose.yaml
 
 
 @dataclass(frozen=True)
@@ -64,6 +65,11 @@ class Flight:
     link_lost_for_s: float = 1e9            # and then it works again, at the latest when the drone has landed: then the operator has it in their hands
     link_lost_with_fault: bool = False      # the same as soon as its fault happens. Then the drone has to cope alone
     radio: Radio = Radio()
+    operator: str = ""         # what somebody who wears the dock does: "stand", "follow", "tour" or "leave", see sim/person/walk.py. Empty: nobody, and it starts on the ground
+    operator_seed: int = 0
+    operator_start_s: float = 60.0  # they set off at this simulator time. The drone is in the air by then
+    expect_dock: bool = True   # False without a radio or cameras: then the drone cannot dock, and has to land clear of the operator where it last knew them
+    must_meet: bool = False    # this flight is there to show that the drone meets somebody who walks. Without that it has proven nothing
     home_cause: str = ""       # the reason to come home that this test is about, empty if any will do
     expect_home: bool = True   # False if the drone may land where it is
     truth: bool = False        # with cameras, but steering by simulator truth. For recordings only
@@ -91,12 +97,13 @@ class Progress:
 class Containers:
     """The simulator, sensors and onboard computer of one flight."""
 
-    def __init__(self, flight: Flight, folder: Path, world: str) -> None:
-        self.flight, self.folder = flight, folder
+    def __init__(self, flight: Flight, folder: Path, world: str, dock_height_m: float = 0.0) -> None:
+        self.flight, self.folder, self.dock_height_m = flight, folder, dock_height_m
         self.project = f"buzz-{folder.name}"
         self.gpu = flight.cameras and has_gpu()
         self.env = {"BUZZ_PACE": str(flight.pace), "BUZZ_CAMERAS": "1" if flight.cameras else "0", "BUZZ_STEP_S": str(flight.step_s), "BUZZ_RECORD": "1",
                     "BUZZ_STATION_ARGS": " ".join(self._station_args()), "BUZZ_RADIO_ARGS": " ".join(flight.radio.args()),
+                    "BUZZ_OPERATOR": flight.operator, "BUZZ_OPERATOR_SEED": str(flight.operator_seed), "BUZZ_OPERATOR_START_S": str(flight.operator_start_s),
                     "BUZZ_AIRFRAME": flight.airframe, "BUZZ_WORLD": world, "BUZZ_RUN_HOST_DIR": str(folder)}
 
     def compose(self, *args: str) -> list[str]:
@@ -113,7 +120,7 @@ class Containers:
 
     def _station_args(self) -> list[str]:
         flight = self.flight
-        args = ["--scout"] if flight.scout else []
+        args = [*(["--scout"] if flight.scout else []), *(["--chest", "5700", "--dock-height", str(self.dock_height_m)] if flight.operator else [])]
         return args + (["--recall-after", str(flight.recall_after_s)] if flight.recall_after_s is not None else [])
 
     def cut_link(self, cut: bool = True) -> None:
@@ -137,7 +144,8 @@ class Containers:
             raise RuntimeError(started.stderr[-1500:])
 
     def _start_station(self) -> None:
-        started = run(self.compose("up", "-d", "--no-deps", "--no-recreate", "relay", "station"), self.env, timeout=120)
+        worn = ["chest"] if self.flight.operator else []
+        started = run(self.compose("up", "-d", "--no-deps", "--no-recreate", "relay", "station", *worn), self.env, timeout=120)
         if started.returncode != 0:
             raise RuntimeError(started.stderr[-1500:])
 
@@ -151,7 +159,7 @@ class Containers:
     def start_onboard(self, mission: str) -> subprocess.Popen[str]:
         mode = "fly-blind" if not self.flight.cameras else "fly-truth" if self.flight.truth else "fly"
         args = self.compose("run", "--rm", "-T", "--no-deps", "onboard", mode, "-p", f"mission:={mission}",
-                            "-p", "event_log:=/run_out/events.jsonl", "-p", "track_log:=/run_out/track.csv")
+                            "-p", "event_log:=/run_out/events.jsonl", "-p", "track_log:=/run_out/track.csv", "-p", f"dock_height_m:={float(self.dock_height_m)}")
         with (self.folder / "onboard.log").open("w", encoding="utf-8") as log:
             return subprocess.Popen(args, cwd=ROOT, env=child_env(self.env), stdout=log, stderr=subprocess.STDOUT, text=True)
 
@@ -165,7 +173,10 @@ class Containers:
             gateway = run(["docker", "logs", f"{self.project}-gateway"])
             (self.folder / "sensors.log").write_text(gateway.stdout + gateway.stderr, encoding="utf-8")
             (self.folder / "station.log").write_text(run(self.compose("logs", "--no-color", "station"), self.env).stdout, encoding="utf-8")
-        run(self.compose("down", "-v", "-t", "1", "--remove-orphans"), self.env)
+        if self.flight.operator:
+            (self.folder / "chest.log").write_text(run(self.compose(*WORN, "logs", "--no-color", "chest"), self.env).stdout, encoding="utf-8")
+        # Compose leaves a service alone whose profile is not named, and then also the network, of which Docker has only about thirty.
+        run(self.compose(*WORN, "down", "-v", "-t", "1", "--remove-orphans"), self.env)
         leftovers = run(["docker", "ps", "-aq", "--filter", f"name={self.project}"]).stdout.split()
         if leftovers:
             run(["docker", "rm", "-f", *leftovers])
@@ -279,8 +290,12 @@ def _idle_ms(folder: Path) -> float | None:
         return min(times, default=None)
 
 
+class Refused(Exception):
+    """There is nothing to fly: in this building the operator cannot do what they should. That says nothing about the drone."""
+
+
 def _attempt(flight: Flight, aloft: Callable[[], None]) -> tuple[Path, str]:
-    """Fly once. Returns the folder with the logs, and how it ended."""
+    """Fly once. Returns the folder with the logs, and how it ended. Raises Refused before anything has been started."""
     with _starting:  # folder names carry the time in seconds
         while (folder := RUNS / f"{datetime.now():%Y%m%d-%H%M%S}-{flight.name}").exists():
             time.sleep(0.2)
@@ -290,7 +305,9 @@ def _attempt(flight: Flight, aloft: Callable[[], None]) -> tuple[Path, str]:
     config.write_text(json.dumps(asdict(flight), indent=2), encoding="utf-8")
     plan = _judge("plan", folder, world)
     config.write_text(json.dumps({**asdict(flight), **plan}, indent=2), encoding="utf-8")
-    containers = Containers(flight, folder, world)
+    if "refused" in plan:
+        raise Refused(plan["refused"])
+    containers = Containers(flight, folder, world, plan.get("dock_height_m", 0.0))
     state = "late"
     try:
         containers.start_simulator()
@@ -333,11 +350,26 @@ def void_reason(state: str, verdict: dict[str, Any]) -> str:
 Turn = Callable[[], AbstractContextManager[Callable[[], None]]]
 
 
-def fly(flight: Flight, turn: Turn = lambda: nullcontext(lambda: None)) -> tuple[Path, bool]:
+@dataclass(frozen=True)
+class Flown:
+    """What became of a flight."""
+
+    name: str
+    passed: bool
+    folder: Path | None = None  # with the logs of the last attempt
+    void: str = ""              # why it says nothing about the drone, although it was flown as often as allowed
+    refused: str = ""           # why it was not flown at all
+
+
+def fly(flight: Flight, turn: Turn = lambda: nullcontext(lambda: None)) -> Flown:
     """Fly one mission and judge it from simulator truth. Only void flights are repeated, whether they went well or not. Each attempt waits for its own turn."""
     for attempt in range(1, MAX_ATTEMPTS + 1):
-        with turn() as aloft:
-            folder, state = _attempt(flight, aloft)
+        try:
+            with turn() as aloft:
+                folder, state = _attempt(flight, aloft)
+        except Refused as reason:
+            print(f"NOT FLOWN  {flight.name}: {reason}", flush=True)
+            return Flown(flight.name, False, refused=str(reason))
         verdict = _judge("flight", folder, world_name(flight.world))
         void = void_reason(state, verdict)
         if not void:
@@ -350,19 +382,51 @@ def fly(flight: Flight, turn: Turn = lambda: nullcontext(lambda: None)) -> tuple
         lines.append("the flight took too long")
     print("\n".join([f"{'PASS' if passed else 'FAIL'}  {flight.name}: {lines[0]}", *(f"      {line}" for line in lines[1:]),
                      f"      {folder.relative_to(ROOT).as_posix()}"]), flush=True)
-    return folder, passed
+    return Flown(flight.name, passed, folder, void)
 
 
-def fly_all(flights: list[Flight], at_once: int) -> int:
+def fly_each(flights: list[Flight], at_once: int) -> list[Flown]:
     """Fly several independent flights in the given order. Those that need the computer alone go first.
 
     Up to at_once of them fly side by side, but only while other programs leave enough of the processor.
     """
-    passed, turns = [fly(flight)[1] for flight in flights if flight.alone], Turns(pace=max((flight.pace for flight in flights), default=1.0))
+    flown, turns = [fly(flight) for flight in flights if flight.alone], Turns(pace=max((flight.pace for flight in flights), default=1.0))
 
     with ThreadPoolExecutor(max_workers=at_once) as pool:
-        passed += pool.map(lambda flight: fly(flight, turns.turn)[1], [flight for flight in flights if not flight.alone])
-    return 0 if all(passed) else 1
+        flown += pool.map(lambda flight: fly(flight, turns.turn), [flight for flight in flights if not flight.alone])
+    return flown
+
+
+def fly_all(flights: list[Flight], at_once: int, may_refuse: bool = False) -> int:
+    """All of them have to pass. may_refuse: buildings in which the operator cannot walk are only named, as long as there is one left that says something."""
+    flown = fly_each(flights, at_once)
+    if refused := [f.name for f in flown if f.refused]:
+        print(f"not flown: {len(refused)} of {len(flown)} ({', '.join(refused)})", flush=True)
+    counted = [f for f in flown if not (may_refuse and f.refused)]
+    return 0 if counted and all(f.passed for f in counted) else 1
+
+
+def standing_trials(count: int, worlds: list[int], pace: float = 1.0) -> list[Flight]:
+    """Somebody stands, and the radio and the cameras work: the trials in which the drone has to dock nine times out of ten.
+
+    Every building has its own sway, sensor errors and way home, and so has every new round through the buildings.
+    """
+    return [Flight(f"stand-{worlds[k % len(worlds)]:02d}-{k // len(worlds)}", cameras=True, world=worlds[k % len(worlds)], scout=True, operator="stand",
+                   operator_seed=k // len(worlds), recall_after_s=40.0, pace=pace) for k in range(count)]
+
+
+def docking_rate(flights: list[Flight], at_once: int) -> int:
+    """Fly standing trials and work out how many of them end in the dock. A single one may fail."""
+    flown = fly_each(flights, at_once)
+    RUNS.mkdir(parents=True, exist_ok=True)
+    trials = [{"name": f.name, "folder": f.folder.name if f.folder else "", "void": f.void, "refused": f.refused} for f in flown]
+    result = run(["docker", "run", "--rm", "--network", "none", "-v", f"{ROOT}:/buzz:ro", "-v", f"{RUNS}:/runs:ro", "buzz/sim",
+                  "python3", "-m", "eval.judge", "rate", "/runs", "--trials", json.dumps(trials)], timeout=120)
+    if result.returncode != 0:
+        raise RuntimeError(result.stderr[-1500:])
+    verdict = json.loads(result.stdout.strip().splitlines()[-1])
+    print("\n".join([f"{'PASS' if verdict['passed'] else 'FAIL'}  {verdict['lines'][0]}", *(f"      {line}" for line in verdict["lines"][1:])]), flush=True)
+    return 0 if verdict["passed"] else 1
 
 
 GO_SEEDS = (0, 1, 3, 4, 5, 7, 8, 9, 10, 11)
@@ -383,5 +447,13 @@ TEST_GROUPS: dict[str, list[Flight]] = {
               Flight("scout-battery", cameras=True, world=12, scout=True, fault="battery", fault_after_m=5.0, home_cause="battery"),
               Flight("scout-blind", cameras=True, world=15, scout=True, fault="cameras", fault_after_m=5.0, home_cause="vision"),
               Flight("scout-blocked", cameras=True, world=8, scout=True, fault="blocked", fault_after_m=2.5, link_lost_with_fault=True, home_cause="link_lost")],
+    # Near the operator the drone also looks for markers, so one of these has the computer alone and shows what that costs.
+    "dock": [Flight("dock-stand", cameras=True, world=0, scout=True, operator="stand", recall_after_s=40.0, home_cause="asked", alone=True),
+             # The station gives the first goal at about 17 s, so the drone turns back at 77 s. The operator walks from 80 to 91 s, towards it and past it.
+             Flight("dock-walking", cameras=True, world=12, scout=True, operator="follow", operator_start_s=80.0, recall_after_s=60.0, home_cause="asked", must_meet=True),
+             # These have long stopped somewhere else when the drone comes home, one in the building and one down the street.
+             Flight("dock-follow", cameras=True, world=4, scout=True, operator="follow", recall_after_s=60.0, home_cause="asked"),
+             Flight("dock-leave", cameras=True, world=8, scout=True, operator="leave", recall_after_s=60.0, home_cause="asked"),
+             Flight("dock-link", cameras=True, world=10, scout=True, operator="follow", link_lost_after_s=60.0, home_cause="link_lost", expect_dock=False)],
     "up": [Flight(f"go-{seed:02d}-up1", cameras=True, world=seed, go=True, radio=EVERYWHERE, level=1) for seed in UPSTAIRS_SEEDS],
 }

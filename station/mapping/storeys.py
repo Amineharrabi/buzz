@@ -13,6 +13,8 @@ UNKNOWN, FREE, SOLID = 0, 1, 2
 
 @dataclass(frozen=True)
 class StoreyConfig:
+    takeoff_m: float = 0.0           # height of the takeoff point above the ground. Not 0 if the drone starts from somebody's chest
+    takeoff_spread_m: float = 0.3    # and people are not all of the same height
     least_height_m: float = 2.0      # from one floor to the next
     least_floor_m2: float = 3.0      # of floor seen, before it counts as a storey
     headroom_m: float = 0.6          # free space above something that counts as floor
@@ -38,15 +40,17 @@ def _floor_area(state: np.ndarray, resolution: float, config: StoreyConfig) -> n
 def find_floors(state: np.ndarray, resolution: float, first_layer: int, config: StoreyConfig) -> list[int]:
     """Layers that hold a floor, from the bottom up. first_layer is the height of layer 0 in cells above the takeoff point.
 
-    The drone took off from the ground, so there is always a floor there. Others need enough visible floor. Heights are
+    There is always a floor where the drone took off, or below the dock it started from. Others need enough visible floor. Heights are
     a little uncertain, so a floor may be spread over neighbouring layers.
     """
     area = _floor_area(state, resolution, config)
     smooth = np.convolve(area, np.ones(5), mode="same")
     apart = round(config.least_height_m / resolution)
-    ground = -1 - first_layer
-    near_ground = area[max(0, ground - 3):ground + 4]
-    floors = [max(0, ground - 3) + int(near_ground.argmax()) if near_ground.any() else ground]
+    ground = -1 - first_layer - round(config.takeoff_m / resolution)
+    reach = 3 + (round(config.takeoff_spread_m / resolution) if config.takeoff_m else 0)
+    lowest = max(0, ground - reach)
+    near_ground = area[lowest:ground + reach + 1]
+    floors = [lowest + int(near_ground.argmax()) if near_ground.any() else ground]
     for z in np.argsort(-smooth):
         if smooth[z] < config.least_floor_m2:
             break

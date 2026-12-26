@@ -35,6 +35,8 @@ from sensor_msgs.msg import BatteryState, Image, Imu
 from std_msgs.msg import Float32
 
 from sim.airframes.spec import Airframe, load
+from sim.person.body import body
+from sim.person.walk import DockPose
 from sim.sensors.battery import Battery
 from sim.worldgen.rubble import Rubble, RubbleFinder
 from sim.sensors.corruption import CameraModel, DepthModel, apply_panes, corrupt_image, corrupt_ranges, optical_depth
@@ -42,7 +44,7 @@ from sim.sensors.lamp import light_fields
 from sim.sensors.small import FlowModel, RangeModel, floor_light, measure_flow, measure_range
 from sim.sensors.raycast import SceneRays, camera_rays
 from sim.worldgen.metadata import load_scene
-from sim.worldgen.scene import Scene
+from sim.worldgen.scene import Scene, Solid
 
 TOF_BINNING = 2           # real time-of-flight cameras also average neighbouring pixels to reach full range
 HAZE_GRID = (10, 16)      # rows, columns of the coarse haze estimate
@@ -240,6 +242,7 @@ class Gateway:
         self.truth, self.start, self.light, self.next_flow_ns = Truth(), None, 255.0, 0
         self.flow_model, self.range_model = FlowModel(), RangeModel()
         self.world, self.model = args.world, args.model
+        self.wearer: list[Solid] = []  # the operator's body and the dock, now
         self.rubble = RubbleThread(self.faults.scene, self.drop) if args.fault == "blocked" and self.faults.scene else None
         if self.rubble:
             self.rubble.start()
@@ -270,6 +273,7 @@ class Gateway:
         subscriptions: list[tuple[Any, str, Callable[[Any], None]]] = [
             (GzImu, f"{base}/imu_sensor/imu", self.on_imu),
             (GzOdometry, "/truth/odometry", self.on_truth),
+            (GzOdometry, "/truth/operator", self.on_operator),
             (GzActuators, f"/{args.model}/command/motor_speed", self.on_motors),
             (GzImage, "/drone/stereo/left", lambda m: self.on_image("left", m)),
             (GzImage, "/drone/stereo/right", lambda m: self.on_image("right", m)),
@@ -309,6 +313,11 @@ class Gateway:
                     self.rubble.wanted.set()
             if self.truth_out:
                 self.publish_truth(ns, position, turn @ velocity, ned_attitude(q.w, q.x, q.y, q.z))
+
+    def on_operator(self, msg: Any) -> None:
+        p, q = msg.pose.position, msg.pose.orientation
+        yaw = math.atan2(2 * (q.w * q.z + q.x * q.y), 1 - 2 * (q.y * q.y + q.z * q.z))
+        self.wearer = body(DockPose(stamp_ns(msg.header) * 1e-9, (p.x, p.y, p.z), yaw, (0.0, 0.0, 0.0), False))
 
     def drop(self, rubble: Rubble) -> None:
         request = EntityFactory(sdf=rubble_sdf(rubble), name="rubble")
@@ -360,7 +369,7 @@ class Gateway:
         return self.fault.active(ns, float(np.linalg.norm((self.truth.entries[-1][1] - self.start)[:2])))
 
     def publish_flow(self, ns: int, position: np.ndarray, turn: np.ndarray, velocity: np.ndarray, rate: np.ndarray) -> None:
-        height = measure_range(self.faults.rays, position, turn, self.range_model, self.faults.rng)
+        height = measure_range(self.faults.rays, position, turn, self.range_model, self.faults.rng, self.wearer)
         dark = self.is_failing(ns) and self.fault.kind == "darkness"
         light = 0.0 if dark else floor_light(self.light, height, self.flow_model)  # "darkness" means every light fails
         flow = measure_flow(velocity, rate, height, light, FLOW_PERIOD_S, self.flow_model, self.faults.rng)

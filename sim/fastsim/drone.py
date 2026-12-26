@@ -97,14 +97,19 @@ class FastDrone:
         self.believed_yaw = math.remainder(self.believed_yaw + turn, 2 * math.pi)
         return self.velocity * dt
 
-    def move(self, dt: float, step: np.ndarray, flow_works: bool) -> None:
-        """Take a step, and update the belief with an error that depends on how well the drone sees."""
+    def drift(self, flow_works: bool) -> np.ndarray:
+        """Typical error in each direction, per square root of a metre flown."""
+        m = self.model
+        size = m.drift_blind if self.trust == LOST and not flow_works else m.drift[self.trust]
+        return np.array([size * math.sqrt(0.5), size * math.sqrt(0.5), m.height_drift[self.trust]])
+
+    def move(self, dt: float, step: np.ndarray, flow_works: bool, slide: np.ndarray | None = None) -> None:
+        """Take a step, and update the belief with an error that depends on how well the drone sees. slide: that error, if it is not to be drawn here."""
         m = self.model
         far = float(np.linalg.norm(step))
         self.position = self.position + step
         self.flown_m += far
-        size = m.drift_blind if self.trust == LOST and not flow_works else m.drift[self.trust]
-        error = self.rng.normal(0, 1, 3) * math.sqrt(far) * np.array([size * math.sqrt(0.5), size * math.sqrt(0.5), m.height_drift[self.trust]])
+        error = self.rng.normal(0, 1, 3) * math.sqrt(far) * self.drift(flow_works) if slide is None else slide
         moved = self._turned(step, self.believed_yaw - self.yaw) + error
         jump = self._jumping * min(1.0, dt / m.jump_s) if np.linalg.norm(self._jumping) > 0.02 else self._jumping
         self._jumping = self._jumping - jump

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import zlib
 from collections.abc import Callable
 from typing import Any
 
@@ -19,11 +18,6 @@ from station.radio import RadioEnd
 
 DRONE, STATION = 1, 2  # the numbers of their starts, see interfaces/link.proto. Nobody starts twice here
 SILENCE_S = 1.0  # the drone's status comes every half second, so this long a gap means something was lost
-
-
-def pack(depth: np.ndarray) -> bytes:
-    """A depth picture as the drone sends it, see link_node.cpp."""
-    return zlib.compress(np.diff(depth.astype(np.int16), axis=1, prepend=0).astype(np.uint8).tobytes(), 9)
 
 
 class Airwaves:
@@ -54,7 +48,7 @@ class Airwaves:
     def tell(self, status: link_pb2.Status) -> None:
         self.outbox.set_status(link_pb2.ToStation(status=status, drone=DRONE).SerializeToString())
 
-    def exchange(self, now: float, drone_at: np.ndarray, hear: Callable[[Request | None], None]) -> list[Any]:
+    def exchange(self, now: float, drone_at: np.ndarray, hear: Callable[[Request | None, Any], None]) -> list[Any]:
         """One step of the radio. hear is called with everything that reaches the drone. Returns the scans that are ready for the map."""
         relay = self.relay
         relay.look(drone_at, self.cut, now)
@@ -70,7 +64,7 @@ class Airwaves:
             message = link_pb2.ToDrone.FromString(packet)
             have = message.have
             self.outbox.on_have(now, have.next, have.beyond, have.station, have.drone)
-            hear(_request(message.request) if message.HasField("request") else None)
+            hear(_request(message.request) if message.HasField("request") else None, message.operator if message.HasField("operator") else None)
         return ready
 
     def note(self, now: float) -> None:

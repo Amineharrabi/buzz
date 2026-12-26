@@ -13,6 +13,7 @@
   python buzz.py test maps        map all buildings with made-up scans and drift, without the simulator
   python buzz.py test fast        168 whole missions with a simplified drone, without the simulator
   python buzz.py test sim         simulated flight tests
+  python buzz.py test sim dock --repeat 20   how often the drone ends in the dock of somebody who stands
   python buzz.py bench            camera rendering speed, CPU and GPU
   python buzz.py ci               what the pre-commit hook runs
 """
@@ -29,10 +30,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 
-from runner.flying import EVERYWHERE, TEST_GROUPS, Flight, Radio, fly, fly_all
+from runner.flying import EVERYWHERE, TEST_GROUPS, Flight, Radio, docking_rate, fly, fly_all, standing_trials
 from runner.host import GPU_ARGS, ROOT, RUNS, WORLDS, child_env, compose, generate_worlds, has_gpu, run, world_name
 
 FAULTS = ["none", "recall", "link", "dropout", "battery", "vision", "blocked"]  # of eval/missions.py
+OPERATORS = ["stand", "follow", "tour", "leave"]  # of sim/person/walk.py
 AT_ONCE = 2  # test flights side by side at full speed. A third one makes vision late on a 16-thread PC, which looks like lost tracking
 
 
@@ -137,7 +139,7 @@ def test_maps(drift: float) -> int:
     return 1 if bad else 0
 
 
-def test_fast(seeds: list[int], faults: list[str], repeat: int, radio: Radio) -> int:
+def test_fast(seeds: list[int], faults: list[str], repeat: int, radio: Radio, operators: list[str]) -> int:
     """Fast tier: whole missions with the real pilot and the real station on a simplified drone, several at a time."""
     started, folder = time.time(), RUNS / f"{datetime.now():%Y%m%d-%H%M%S}-missions"
     for seed in seeds:
@@ -145,7 +147,7 @@ def test_fast(seeds: list[int], faults: list[str], repeat: int, radio: Radio) ->
     folder.mkdir(parents=True)
     jobs = max(2, (os.cpu_count() or 4) // 2)
     result = run(["docker", "run", "--rm", "--network", "none", "-e", "OPENBLAS_NUM_THREADS=1", "-v", f"{ROOT}:/buzz:ro", "-v", f"{folder}:/run_out", "buzz/fast", "-m", "eval.missions",
-                  "--seeds", *map(str, seeds), "--faults", *faults, "--repeat", str(repeat), *radio.args(), "--jobs", str(jobs), "--save", "/run_out"], timeout=7200)
+                  "--seeds", *map(str, seeds), "--faults", *faults, "--repeat", str(repeat), *(["--operators", *operators] if operators else []), *radio.args(), "--jobs", str(jobs), "--save", "/run_out"], timeout=7200)
     if result.returncode != 0:
         print(f"FAIL  {result.stderr[-1500:]}")
         return 1
@@ -165,21 +167,50 @@ def test_sim(group: str, only: list[str], pace: float) -> int:
     return fly_all([replace(flight, pace=pace) for flight in chosen], round(AT_ONCE / pace))
 
 
+# For the summary: three buildings for each condition, chosen for the light and dust they have. Seeds are lit, dim, dark, lit in turn, and every third one is dusty.
+EVALUATION = [
+    *(Flight(f"eval-normal-{seed}", cameras=True, world=seed, scout=True) for seed in (0, 8, 12)),
+    *(Flight(f"eval-dark-{seed}", cameras=True, world=seed, scout=True) for seed in (2, 6, 14)),
+    *(Flight(f"eval-dust-{seed}", cameras=True, world=seed, scout=True) for seed in (4, 7, 16)),
+    *(Flight(f"eval-link_loss-{seed}", cameras=True, world=seed, scout=True, link_lost_after_s=45.0, home_cause="link_lost") for seed in (0, 8, 12)),
+    *(Flight(f"eval-moving_operator-{seed}", cameras=True, world=seed, scout=True, operator="follow", recall_after_s=60.0, home_cause="asked") for seed in (0, 4, 8)),
+]
+
+
+def evaluate(full: bool, pace: float) -> int:
+    """The one-page summary: every condition with both sizes of drone in the fast tier, and with full, 15 flights of the full simulator first."""
+    if full:
+        fly_all([replace(flight, pace=pace) for flight in EVALUATION], round(AT_ONCE / pace))  # a flight that fails belongs into the summary as well
+    started, folder = time.time(), RUNS / f"{datetime.now():%Y%m%d-%H%M%S}-conditions"
+    for seed in range(24):
+        world_name(seed)
+    folder.mkdir(parents=True)
+    in_fast = ["docker", "run", "--rm", "--network", "none", "-e", "OPENBLAS_NUM_THREADS=1", "-v", f"{ROOT}:/buzz:ro"]
+    flown = run([*in_fast, "-v", f"{folder}:/run_out", "buzz/fast", "-m", "eval.conditions", "--save", "/run_out", "--jobs", str(max(2, (os.cpu_count() or 4) * 3 // 4))], timeout=7200)
+    if flown.returncode != 0:
+        print(f"FAIL  {flown.stderr[-1500:]}")
+        return 1
+    written = run([*in_fast, "-v", f"{ROOT / 'docs'}:/docs", "buzz/fast", "-m", "eval.summary", "--fast", f"eval/runs/{folder.name}", "--out", "/docs"], timeout=600)
+    print(written.stderr[-1500:] if written.returncode else f"docs/results.md is up to date ({time.time() - started:.0f} s for the fast tier)")
+    return written.returncode
+
+
 def go(seeds: list[int], level: int, record: bool, truth: bool, at_once: int, pace: float) -> int:
     """Trips to a goal and back, one per building."""
     return fly_all([Flight(f"go-{seed:02d}" + (f"-up{level}" if level else ""), cameras=True, world=seed, go=True, radio=EVERYWHERE, level=level, record=record, truth=truth, alone=at_once == 1, pace=pace)
                     for seed in seeds], at_once)
 
 
-def scout(seeds: list[int], recall_after_s: float | None, at_once: int, radio: Radio, pace: float) -> int:
+def scout(seeds: list[int], recall_after_s: float | None, at_once: int, radio: Radio, operator: str = "", pace: float = 1.0) -> int:
     """Explore, one flight per building."""
-    return fly_all([Flight(f"scout-{seed:02d}", cameras=True, world=seed, scout=True, recall_after_s=recall_after_s, alone=at_once == 1, radio=radio, pace=pace) for seed in seeds], at_once)
+    return fly_all([Flight(f"scout-{seed:02d}", cameras=True, world=seed, scout=True, recall_after_s=recall_after_s, alone=at_once == 1, radio=radio, operator=operator, pace=pace) for seed in seeds],
+                   at_once, may_refuse=True)
 
 
 def sim(fly_mission: bool, cameras: bool, world: int | None) -> int:
     """Start the simulator in the foreground. Ctrl-C stops it."""
     if fly_mission:
-        return 0 if fly(Flight(cameras=cameras, world=world))[1] else 1
+        return 0 if fly(Flight(cameras=cameras, world=world)).passed else 1
     env = child_env({"BUZZ_CAMERAS": "1" if cameras else "0", "BUZZ_WORLD": world_name(world)})
     (RUNS / "last").mkdir(parents=True, exist_ok=True)
     gpu = cameras and has_gpu()
@@ -212,9 +243,11 @@ def main() -> int:
     test_args.add_argument("group", nargs="?", default="all", choices=["all", *TEST_GROUPS], help="only one group of flight tests")
     test_args.add_argument("--flight", nargs="+", default=[], metavar="NAME", help="for sim: only these flights, such as go-04")
     test_args.add_argument("--drift", type=float, default=1.0, help="for maps: percent of the distance flown")
-    test_args.add_argument("--world", type=int, metavar="SEED", nargs="+", default=list(range(24)), help="for fast: which buildings")
+    test_args.add_argument("--world", type=int, metavar="SEED", nargs="+", default=list(range(24)), help="for fast, and for sim dock --repeat: which buildings")
     test_args.add_argument("--fault", nargs="+", default=FAULTS, choices=FAULTS, help="for fast: what goes wrong")
-    test_args.add_argument("--repeat", type=int, default=1, help="for fast: so many times, with other sensor errors every time")
+    test_args.add_argument("--operator", nargs="+", default=[], choices=OPERATORS, help="for fast: what somebody who wears the dock does")
+    test_args.add_argument("--repeat", type=int, default=1, help="for fast: so many times, with other sensor errors every time. "
+                           "For sim dock: so many trials with somebody who stands, in other buildings and with other sway, to work out the docking rate")
     test_args.add_argument("--radio-kbit", type=float, default=1000.0, help="for fast: what the radio carries per second")
     test_args.add_argument("--radio-delay-ms", type=float, default=20.0, help="for fast: how long a packet takes at least")
     test_args.add_argument("--radio-loss", type=float, default=0.0, help="for fast: share of transmissions lost to interference, on top of what the walls do")
@@ -230,8 +263,11 @@ def main() -> int:
     scout_args.add_argument("--radio-loss", type=float, default=0.0, help="share of transmissions lost to interference, on top of what the walls do")
     scout_args.add_argument("--world", type=int, metavar="SEED", nargs="+", default=[0])
     scout_args.add_argument("--recall-after", type=float, metavar="SECONDS", help="call the drone back this long after its first goal")
+    scout_args.add_argument("--operator", default="", choices=OPERATORS, help="what somebody who wears the dock does. Without it the drone starts and lands on the ground")
     scout_args.add_argument("--at-once", type=int, default=1, help="flights side by side. Each needs about 4 free processor threads")
-    for flights in (test_args, go_args, scout_args):
+    eval_args = commands.add_parser("eval")
+    eval_args.add_argument("--full", action="store_true", help="also fly 15 flights of the full simulator first (about 45 minutes)")
+    for flights in (test_args, go_args, scout_args, eval_args):
         flights.add_argument("--pace", type=float, default=1.0, help="simulated seconds per second. 0.5 leaves every program twice the time, for a busy computer")
     bench_args = commands.add_parser("bench")
     bench_args.add_argument("modes", nargs="*", default=["cpu", "gpu-egl"], help="cpu, gpu-egl, gpu-glx or probe")
@@ -246,12 +282,18 @@ def main() -> int:
         return worlds(args.first, args.count, args.check)
     if args.command == "test":
         if args.suite == "fast":
-            return test_fast(args.world, args.fault, args.repeat, _radio(args))
+            return test_fast(args.world, args.fault, args.repeat, _radio(args), args.operator)
+        if args.suite == "sim" and args.repeat > 1:
+            if args.group != "dock" or args.flight:
+                parser.error("only the standing trials of the group dock can be repeated: test sim dock --repeat N")
+            return docking_rate(standing_trials(args.repeat, args.world, args.pace), round(AT_ONCE / args.pace))
         return test_unit() if args.suite == "unit" else test_maps(args.drift) if args.suite == "maps" else test_sim(args.group, args.flight, args.pace)
     if args.command == "go":
         return go(args.world, args.level, args.record, args.truth, args.at_once, args.pace)
     if args.command == "scout":
-        return scout(args.world, args.recall_after, args.at_once, _radio(args), args.pace)
+        return scout(args.world, args.recall_after, args.at_once, _radio(args), args.operator, args.pace)
+    if args.command == "eval":
+        return evaluate(args.full, args.pace)
     if args.command == "bench":
         return bench(args.modes, args.seconds)
     return build(quiet=True) or test_unit()

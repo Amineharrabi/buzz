@@ -11,7 +11,7 @@ import pytest
 from scenes import CAMERA, scan_box
 
 from station.mapping.layout import Cell, Layout, apply_changes, load_layout, save_layout
-from station.mapping.mapper import Mapper
+from station.mapping.mapper import Mapper, MapperConfig
 from station.mapping.scan import CLEAR, SILENT, Scan, quantise, to_points
 
 
@@ -117,3 +117,16 @@ def test_a_saved_map_loads_as_it_was(tmp_path: Path) -> None:
     assert again.version == mapper.layout.version and again.origin == mapper.layout.origin
     assert [(s.number, s.floor_z) for s in again.storeys] == [(s.number, s.floor_z) for s in mapper.layout.storeys]
     assert np.array_equal(again.storeys[0].cells, mapper.layout.storeys[0].cells)
+
+
+def test_the_floor_is_found_below_a_dock_on_somebodys_chest() -> None:
+    """The first maps of flights that started from the chest had their floor plan cut 1.4 m too high. Every room was drawn as one obstacle."""
+    room = ((-3.0, -2.5, -1.42), (3.0, 2.5, 1.2))  # the operator is a little taller than the station was told
+    mapper = Mapper(MapperConfig.from_dock(1.35))
+    for i in range(24):
+        mapper.add(scan_box(i, (0.0, 0.0, 0.0), i * math.pi / 6, room))
+    mapper.refresh()
+    (storey,) = mapper.layout.storeys
+    assert storey.floor_z == pytest.approx(0.0, abs=0.12)
+    x, y = np.round((np.array([1.0, 0.5]) - mapper.layout.origin) / mapper.layout.resolution).astype(int)
+    assert Cell(storey.cells[x, y]) is Cell.FREE

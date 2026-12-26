@@ -1,12 +1,14 @@
 """The station: receives the drone's scans, keeps the map up to date, sends the drone exploring, and saves the map.
 
-  python -m station.serve --drone 192.168.1.10:5600 --save folder [--scout]
+  python -m station.serve --drone 192.168.1.10:5600 --chest 5700 --save folder [--scout]
 """
 
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import json
+import math
 import os
 import queue
 import resource
@@ -16,14 +18,19 @@ import signal
 import socket
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from types import FrameType
 from typing import Any
 
-from station.commander import Commander, Request
+import chest_pb2
+from google.protobuf.message import DecodeError
+
+from station.commander import MEETING, Commander, Request
+from station.companion import Companion, Known
 from station.link import BrokenStream, to_scan
 from station.mapping.layout import save_layout
-from station.mapping.mapper import Mapper
+from station.mapping.mapper import Mapper, MapperConfig
 from station.radio import RadioEnd
 
 REFRESH_S = 0.5
@@ -32,6 +39,8 @@ PACE = float(os.environ.get("BUZZ_PACE") or 1)  # a simulation that runs slower 
 BEHIND = 5           # scans that wait for their turn. With more, the map is too old to choose a goal by
 POLL_S = 0.01
 LARGEST = 65_535
+NOTE_OPERATOR_S = 0.5
+KNOWN = "operator_place.json"  # in the folder for the map: where the operator was last, for a station that starts again in flight
 
 
 def clock() -> float:
@@ -42,13 +51,16 @@ def clock() -> float:
 class Station:
     """Everything the station knows about this flight."""
 
-    def __init__(self, save: Path | None = None, recall_after_s: float | None = None) -> None:
-        self.commander, self.save = Commander(Mapper(), first_id=int(time.time())), save
+    def __init__(self, save: Path | None = None, recall_after_s: float | None = None, dock_height_m: float = 0.0) -> None:
+        self.commander, self.save = Commander(Mapper(MapperConfig.from_dock(dock_height_m)), first_id=int(time.time())), save
+        self.companion, self.known = Companion(), _known(save / KNOWN) if save else None
         self.drone = 0  # the number of its start, see station/radio.py
         self.status: Any = None
         self.unreadable = 0
         self.log = (save / "station.jsonl").open("w", encoding="utf-8") if save else None
         self.requests = (save / "requests.jsonl").open("w", encoding="utf-8") if save else None
+        self.operators = (save / "operator.jsonl").open("w", encoding="utf-8") if save else None
+        self.noted_s = -math.inf
         self.refreshed_s = 0.0
         self.started_s = clock()
         self.recall_after_s, self.left_s = recall_after_s, None
@@ -57,10 +69,17 @@ class Station:
     def mapper(self) -> Mapper:
         return self.commander.mapper
 
+    def hear(self, status: Any, drone: int) -> None:
+        """The newest status, and whose it is. If the drone has just started again, that has to wait for the new map: on the old one, its
+        places would mean somewhere else."""
+        self.status = status if drone == self.drone else None
+
     def take_scan(self, message: Any, drone: int = 0) -> None:
-        """Scans have to come in order, see station/radio.py."""
+        """Scans have to come in order, see station/radio.py. None instead of the first one only says that the drone has started again."""
         if drone != self.drone:
             self._new_flight(drone)
+        if message is None:
+            return
         try:
             scan = to_scan(message, self.mapper.camera)
         except BrokenStream:
@@ -82,7 +101,45 @@ class Station:
             if self.save:
                 save_layout(self.mapper.layout, self.save / f"map-{self.drone:08x}.npz")
             self.commander.forget_the_map()
-        self.drone = drone
+        self.drone, self.status = drone, None
+        self.companion.forget()
+        self.commander.home = Commander.home  # until the operator's place is known on the new map
+        if self.known and self.known.drone == drone:  # it was this station that started again, in the middle of a flight
+            self.companion.known = self.known
+
+    def feel(self, message: bytes) -> None:
+        """From the sensors on the operator's chest, see interfaces/chest.proto."""
+        try:
+            self.companion.take(chest_pb2.Chest.FromString(message), self.mapper)
+        except DecodeError:
+            self.unreadable += 1
+
+    def operator(self) -> tuple[Any, bool]:
+        """Where the drone finds the operator, as a link_pb2.Operator or nothing, and whether it needs to know that at once."""
+        if self.status is not None:
+            self.companion.hear_drone(self.status, self.mapper)
+        if (home := self.companion.home()) is not None:
+            self.commander.home = home
+        out = self.companion.for_drone(self.mapper, self.status.next_step if self.status else 0)
+        if out is not None and self.operators and out.time_s - self.noted_s >= NOTE_OPERATOR_S:
+            self.noted_s = out.time_s
+            where = self.companion.tracker.whereabouts()
+            assert where
+            told = [round(v, 3) for v in (out.position.x, out.position.y, out.position.z)]
+            self.operators.write(json.dumps({"time_s": round(out.time_s, 2), "on_map": [round(v, 3) for v in where.position], "yaw": round(where.yaw, 4), "told": told,
+                                             "told_yaw": round(out.yaw, 4), "sigma_m": round(where.sigma_m, 3), "standing": where.standing, "ranges": self.companion.believed,
+                                             "refused": self.companion.refused, "pictures": self.companion.pictures}) + "\n")
+            self.operators.flush()
+            self._keep_known()
+        return out, self.status is not None and self.status.phase in MEETING
+
+    def _keep_known(self) -> None:
+        """Written to a second file first, so that a station that is switched off right now leaves the last one behind."""
+        known = self.companion.remember(self.drone)
+        if known and self.save:
+            fresh = self.save / f"{KNOWN}.new"
+            fresh.write_text(json.dumps(dataclasses.asdict(known)), encoding="utf-8")
+            os.replace(fresh, self.save / KNOWN)
 
     def think(self, now_s: float, behind: bool = False) -> Request | None:
         """What to ask the drone for now, if anything."""
@@ -129,24 +186,39 @@ class Station:
                 "outcome": self.commander.outcome}), encoding="utf-8")
 
 
+def _known(file: Path) -> Known | None:
+    """What an earlier station has left behind, if anything."""
+    try:
+        got = json.loads(file.read_text(encoding="utf-8"))
+        return Known(**{**got, "own": tuple(got["own"]), "place": tuple(got["place"])})
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
 class Link:
     """Moves packets between the network and the RadioEnd, on its own thread, so a slow map update never delays an answer."""
 
     def __init__(self, host: str, port: int) -> None:
         self.end, self.lock = RadioEnd(secrets.randbits(32) | 1), threading.Lock()
-        self.scans: queue.Queue[tuple[Any, int]] = queue.Queue()  # each with the number of the drone's start
+        self.scans: queue.Queue[tuple[Any, int]] = queue.Queue()  # each with the number of the drone's start. None in front of the first one
         self.address, self.found, self.stop = (host, port), False, threading.Event()
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.thread = threading.Thread(target=self._run, daemon=True)
         self.thread.start()
 
-    def status(self) -> Any:
+    def status(self) -> tuple[Any, int]:
+        """The newest one, if it still counts, and the number of the drone's start."""
         with self.lock:
-            return self.end.status(clock())
+            return self.end.status(clock()), self.end.drone
 
     def ask(self, request: Request) -> None:
         with self.lock:
             self.end.ask(request)
+
+    def follow(self, operator: Any, urgent: bool) -> None:
+        """Where the operator is, for the drone."""
+        with self.lock:
+            self.end.operator, self.end.urgent_operator = operator, urgent
 
     def close(self) -> None:
         self.stop.set()
@@ -179,11 +251,32 @@ class Link:
             packet = self.socket.recv(LARGEST)
         except OSError:
             return
-        for scan in self.end.receive(packet, now):
+        before = self.end.drone
+        scans = self.end.receive(packet, now)
+        if self.end.drone != before:  # behind the scans of the flight before, which still belong on the old map
+            self.scans.put((None, self.end.drone))
+        for scan in scans:
             self.scans.put((scan, self.end.drone))
 
 
-def work(station: Station, link: Link, stop: threading.Event) -> None:
+class ChestPort:
+    """Where the sensors on the operator's chest report. The network keeps what arrives during a map update."""
+
+    def __init__(self, port: int) -> None:
+        self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+        self.socket.bind(("", port))
+        self.socket.setblocking(False)
+
+    def messages(self) -> Iterator[bytes]:
+        while True:
+            try:
+                yield self.socket.recv(LARGEST)
+            except BlockingIOError:
+                return
+
+
+def work(station: Station, link: Link, stop: threading.Event, chest: ChestPort | None = None) -> None:
     """Take in scans and decide, until told to stop. Then what has already arrived still goes on the map."""
     thought_s = 0.0
     while not (stop.is_set() and link.scans.empty()):
@@ -191,9 +284,14 @@ def work(station: Station, link: Link, stop: threading.Event) -> None:
             station.take_scan(*link.scans.get(timeout=0.05))
         except queue.Empty:
             pass
+        for message in chest.messages() if chest else ():
+            station.feel(message)
         now = clock()
         if now - thought_s >= THINK_S and not stop.is_set():
-            thought_s, station.status = now, link.status()
+            thought_s = now
+            station.hear(*link.status())
+            if chest:
+                link.follow(*station.operator())
             if request := station.think(now, behind=link.scans.qsize() >= BEHIND):
                 link.ask(request)
 
@@ -201,12 +299,14 @@ def work(station: Station, link: Link, stop: threading.Event) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--drone", default="127.0.0.1:5600", help="host:port")
+    parser.add_argument("--chest", type=int, help="port for the sensors on the operator's chest. Without it the drone comes back to where it took off")
+    parser.add_argument("--dock-height", type=float, default=0.0, help="of the dock above the ground, to within 0.3 m. 0 if the drone starts from the ground")
     parser.add_argument("--save", type=Path)
     parser.add_argument("--scout", action="store_true", help="launch and explore as soon as the drone is there")
     parser.add_argument("--recall-after", type=float, help="seconds after the first goal, for tests")
     args = parser.parse_args()
     host, port = args.drone.rsplit(":", 1)
-    stop, station = threading.Event(), Station(args.save, args.recall_after)
+    stop, station = threading.Event(), Station(args.save, args.recall_after, args.dock_height)
     if args.scout:
         station.commander.start_scouting()
 
@@ -216,7 +316,7 @@ def main() -> None:
     signal.signal(signal.SIGTERM, quit_)
     signal.signal(signal.SIGINT, quit_)
     link = Link(host, int(port))
-    work(station, link, stop)
+    work(station, link, stop, ChestPort(args.chest) if args.chest else None)
     link.close()
     station.finish(link.end.longest_silence_s)
 

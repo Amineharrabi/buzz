@@ -1,0 +1,60 @@
+# 15 cm airframe, only for comparison: what do 5 cm more buy? Same computer, cameras and assumptions as buzz_100.toml, scaled where size matters.
+# Every value marked (assumed) is a placeholder until hardware exists. The reasoning is in docs/airframe.md.
+name = "buzz_150"
+px4_airframe_id = 22150
+
+[geometry]
+outer_width_m = 0.150
+prop_diameter_m = 0.0635   # 2.5 inches, a common size. 3 inches do not fit
+guard_thickness_m = 0.0010
+guard_gap_m = 0.0010
+body_height_m = 0.040      # (assumed)
+
+[mass]
+takeoff_kg = 0.120         # (assumed) budget in docs/airframe.md
+rotor_kg = 0.0014          # (assumed) one propeller and motor bell
+gyration_width_m = 0.105   # (assumed) width of the equivalent solid box, for inertia
+
+[propulsion]
+max_thrust_per_motor_n = 0.627   # (assumed) the same thrust to weight as the 10 cm drone
+max_speed_rad_s = 3180.0         # the same blade shape as the 10 cm drone: thrust grows with the fourth power of the diameter
+idle_speed_rad_s = 320.0
+torque_to_thrust_m = 0.007       # (assumed) grows with the diameter
+spin_up_s = 0.025                # (assumed)
+spin_down_s = 0.038              # (assumed)
+drag_per_rotor = 4.15e-6         # (assumed) N per (rad/s * m/s), the same drag to weight at the same speed
+
+[power]
+battery_wh = 7.0                 # (assumed) 50 g pack at 140 Wh/kg
+usable_fraction = 0.8
+propulsion_efficiency = 0.25     # (assumed) the same. Larger propellers do a little better, so this is on the safe side
+electronics_w = 5.0              # (assumed) compute, cameras, radio
+
+[control]                        # those of the 10 cm drone, raised where this one turns more slowly for the same command
+rate_p = 0.057
+rate_i = 0.13
+rate_d = 0.0013
+yaw_rate_p = 0.13
+yaw_rate_i = 0.06
+attitude_p = 7.5
+position_p = 1.5
+velocity_p = 3.0
+height_p = 2.0
+climb_rate_p = 6.0
+takeoff_ramp_s = 0.8
+spool_up_s = 0.5
+max_tilt_deg = 25.0
+max_speed_xy_m_s = 1.5
+max_speed_z_m_s = 0.7
+
+[cameras]                        # the same
+stereo_baseline_m = 0.050
+stereo_width_px = 640
+stereo_height_px = 400
+stereo_hz = 10
+stereo_hfov_rad = 1.50
+tof_width_px = 224
+tof_height_px = 172
+tof_hz = 15
+tof_hfov_rad = 1.85
+tof_range_m = 5.0

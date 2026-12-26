@@ -18,7 +18,7 @@ import numpy as np
 
 from station.link import from_file, to_scan
 from station.mapping.layout import Layout, load_layout
-from station.mapping.mapper import Mapper
+from station.mapping.mapper import Mapper, MapperConfig
 
 
 def cells_different(a: Layout, b: Layout) -> int:
@@ -29,9 +29,9 @@ def cells_different(a: Layout, b: Layout) -> int:
     return sum(int(np.count_nonzero(x.cells != y.cells)) for x, y in zip(left, right, strict=True))
 
 
-def draw(scans: Iterable[Any]) -> Mapper:
+def draw(scans: Iterable[Any], config: MapperConfig | None = None) -> Mapper:
     """The map of all these scans, in the order they were taken."""
-    mapper = Mapper()
+    mapper = Mapper(config)
     for scan in scans:
         mapper.add(to_scan(scan, mapper.camera))
     mapper.refresh()
@@ -39,7 +39,10 @@ def draw(scans: Iterable[Any]) -> Mapper:
 
 
 def compare(run: Path) -> dict[str, int]:
-    mapper = draw(m.scan for m in from_file(run / "link.bin") if m.WhichOneof("what") == "scan")
+    settings = run / "config.json"
+    flown = json.loads(settings.read_text(encoding="utf-8")) if settings.exists() else {}
+    config = MapperConfig.from_dock(flown["dock_height_m"] if flown.get("operator") else 0.0)
+    mapper = draw((m.scan for m in from_file(run / "link.bin") if m.WhichOneof("what") == "scan"), config)
     arrived = json.loads((run / "station_usage.json").read_text(encoding="utf-8"))["scans"]
     return {"scans": mapper.scans, "arrived": arrived, "cells_different": cells_different(mapper.layout, load_layout(run / "map.npz"))}
 

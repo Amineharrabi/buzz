@@ -5,7 +5,8 @@
 | PX4 | onboard | uXRCE-DDS, ROS domain 10 | `px4_msgs` v1.18.0, trimmed list in `docker/onboard/px4_msgs.txt` |
 | onboard | onboard | ROS 2, domain 10 | `interfaces/buzz_msgs` |
 | onboard | station, and back | UDP, in tests through the simulated radio | `interfaces/link.proto` |
-| station | phone | WebSocket (M7) | floor plans: `Layout.changes_since` in `station/mapping/layout.py` |
+| chest sensors | station | UDP by wire, port 5700 | `interfaces/chest.proto`: the operator's own tracker, radio range to the drone, a depth picture every second |
+| station | phone | WebSocket (M7, not merged yet) | floor plans: `Layout.changes_since` in `station/mapping/layout.py` |
 | station | evaluator | `map.npz`, `station.jsonl`, `requests.jsonl` in `eval/runs/` | `station/mapping/layout.py`, `station/serve.py` |
 | simulator | evaluator | files in `eval/runs/` | `sim/truth/recorder.py`, `sim/link/relay.py` |
 | world generator | sensor models, evaluator | `sim/worlds/*/meta.json`, schema version 1 | `sim/worldgen/metadata.py` |
@@ -27,6 +28,8 @@ Units are metres, seconds and radians. Positions are ENU. Simulator truth never 
 | `/onboard/flight_status` | pilot | link | `FlightStatus` |
 | `/onboard/scan` | pilot | link | `Scan`: a small depth picture with its pose, every 30 cm or 15 degrees |
 | `/drone/lamp` | pilot | lamp | 0 to 1 |
+| `/onboard/operator` | link | pilot | `Operator`: where the operator's empty dock is, how sure that is, whether they stand, and places they walked through |
+| `/onboard/marker` | marker | pilot, vision | `Marker`: one marker on the operator's chest, in the drone's body frame. Only while the drone follows or docks |
 
 In simulation `sim/sensors/gateway.py` publishes the sensor topics, after adding the faults of real sensors.
 

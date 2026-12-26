@@ -23,6 +23,11 @@ class MapperConfig:
     storeys: StoreyConfig = StoreyConfig()
     aligner: AlignerConfig | None = AlignerConfig()  # None trusts the drone's own position
 
+    @classmethod
+    def from_dock(cls, height_m: float) -> MapperConfig:
+        """For a drone that starts so high above the ground, on somebody's chest."""
+        return cls(storeys=StoreyConfig(takeoff_m=height_m))
+
 
 class Mapper:
     def __init__(self, config: MapperConfig | None = None, camera: Camera | None = None) -> None:
@@ -74,5 +79,5 @@ class Mapper:
         for floor in find_floors(part, r, z0, self.config.storeys):
             cells = np.zeros(self.shape[:2], dtype=np.uint8)
             cells[window] = draw_storey(part, floor, r, self.config.storeys)
-            plans.append(((floor + 0.5 + z0) * r, cells))
+            plans.append(((floor + 0.5 + z0) * r + self.config.storeys.takeoff_m, cells))  # above the ground
         return self.layout.update(plans)

@@ -6,8 +6,8 @@ COPY station/mapping/octo.cpp station/exploring/views.cpp /src/
 RUN mkdir -p /opt/buzz_station && g++ -O3 -std=c++20 -shared -fPIC -Wall -Wextra $(python3 -m pybind11 --includes) /src/octo.cpp \
       -o /opt/buzz_station/buzz_octomap$(python3-config --extension-suffix) -loctomap -loctomath \
  && g++ -O3 -std=c++20 -shared -fPIC -Wall -Wextra $(python3 -m pybind11 --includes) /src/views.cpp -o /opt/buzz_station/buzz_views$(python3-config --extension-suffix)
-COPY interfaces/link.proto /src/
-RUN protoc -I/src --python_out=/opt/buzz_station /src/link.proto
+COPY interfaces/link.proto interfaces/chest.proto /src/
+RUN protoc -I/src --python_out=/opt/buzz_station /src/link.proto /src/chest.proto
 
 FROM ubuntu:24.04 AS station
 RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-numpy python3-scipy python3-protobuf python3-pytest liboctomap1.9t64 \

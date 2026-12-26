@@ -11,8 +11,9 @@ double dot(const Vec3& a, const Vec3& b) { return a.x * b.x + a.y * b.y + a.z * 
 
 }  // namespace
 
-void PathFollower::start(std::vector<Vec3> path, double yaw) {
+void PathFollower::start(std::vector<Vec3> path, double yaw, double end_speed) {
   if (path.empty()) return;
+  end_speed_ = end_speed;
   const Vec3 old_velocity = reference_.velocity;
   path_ = std::move(path);
   marks_.assign(1, 0.0);
@@ -33,6 +34,16 @@ void PathFollower::start(std::vector<Vec3> path, double yaw) {
 void PathFollower::hold(const Vec3& point, double yaw) {
   start({point}, yaw);
   reference_.velocity = {};
+}
+
+void PathFollower::take_over(const Reference& moving) {
+  hold(moving.position, moving.yaw);
+  reference_.velocity = moving.velocity;
+}
+
+void PathFollower::face(double yaw, double dt) {
+  const double most = config_.turn_rate * dt;
+  reference_.yaw = wrap_angle(reference_.yaw + std::clamp(wrap_angle(yaw - reference_.yaw), -most, most));
 }
 
 Vec3 PathFollower::point_at(double along) const {
@@ -57,8 +68,8 @@ double PathFollower::allowed_speed(const Vec3& drone, double speed_limit, const 
   const auto stop_within = [&](double distance, double final_speed) {
     return std::sqrt(2.0 * config_.braking * std::max(0.0, distance) + final_speed * final_speed);
   };
-  if (norm(reference_.position - drone) > config_.max_lag_m) return 0.0;
-  double speed = std::min({config_.max_speed, speed_limit, stop_within(total_ - along_, 0.0)});
+  if (norm(reference_.position - drone) > config_.max_lag_m + config_.lag_s * std::max(0.0, speed_limit - config_.lag_speed)) return 0.0;
+  double speed = std::min(speed_limit, stop_within(total_ - along_, end_speed_));
   for (std::size_t i = 1; i + 1 < path_.size(); ++i) {
     if (marks_[i] <= along_) continue;
     const Vec3 in = path_[i] - path_[i - 1], out = path_[i + 1] - path_[i];
@@ -83,7 +94,7 @@ double PathFollower::allowed_speed(const Vec3& drone, double speed_limit, const 
   return speed;
 }
 
-Reference PathFollower::update(double dt, const Vec3& drone, double drone_yaw, double speed_limit, const VoxelMap* map, bool turn_to_path) {
+Reference PathFollower::update(double dt, const Vec3& drone, double drone_yaw, double speed_limit, const VoxelMap* map, bool turn_to_path, double acceleration) {
   if (path_.empty()) return reference_;
   double allowed = allowed_speed(drone, speed_limit, map);
   if (turn_to_path && !arrived()) {
@@ -91,14 +102,13 @@ Reference PathFollower::update(double dt, const Vec3& drone, double drone_yaw, d
     if (norm_xy(ahead) > 0.15) {
       const double bearing = std::atan2(ahead.y, ahead.x);
       const double error = wrap_angle(bearing - reference_.yaw);
-      const double most = config_.turn_rate * dt;
-      reference_.yaw = wrap_angle(reference_.yaw + std::clamp(error, -most, most));
+      face(bearing, dt);
       // Slower the further the nose is off, so the drone always looks where it is going. The real nose counts, not only the command.
       const double off = std::max(std::abs(error), std::abs(wrap_angle(bearing - drone_yaw)));
       allowed *= std::max(0.0, 1.0 - off / config_.turn_first_rad);
     }
   }
-  speed_ = allowed > speed_ ? std::min(allowed, speed_ + config_.acceleration * dt)
+  speed_ = allowed > speed_ ? std::min(allowed, speed_ + (acceleration > 0.0 ? acceleration : config_.acceleration) * dt)
                             : std::max(allowed, speed_ - 2.0 * config_.braking * dt);
   const double next = std::min(total_, along_ + speed_ * dt);
   const Vec3 position = point_at(next);

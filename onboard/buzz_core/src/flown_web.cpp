@@ -55,6 +55,28 @@ void FlownWeb::add(const Vec3& place, const VoxelMap& map) {
   shorten_from(own);
 }
 
+std::vector<std::size_t> FlownWeb::in_sight(const Vec3& place, const VoxelMap& map) const {
+  std::vector<std::size_t> found;
+  for (std::size_t i = 0; i < knots_.size(); ++i) {
+    if (norm(knots_[i].place - place) <= reach_m_ && map.seen_line(place, knots_[i].place)) found.push_back(i);
+  }
+  return found;
+}
+
+bool FlownWeb::walk_home_to(std::uint32_t number, const Vec3& place, const VoxelMap& map) {
+  if (knots_.empty() || number != next_step_ || !is_finite(place)) return false;
+  ++next_step_;
+  auto joined = in_sight(place, map);
+  // The operator came from the last place, whether the drone has seen the way between them or not.
+  if (std::find(joined.begin(), joined.end(), home_) == joined.end()) joined.push_back(home_);
+  const std::size_t own = knots_.size();
+  for (const std::size_t i : joined) knots_[i].joined.push_back(own);
+  knots_.push_back({place, 0.0, own, std::move(joined)});
+  home_ = own;
+  recount();
+  return true;
+}
+
 // The way from here has become shorter, and with it perhaps the way from everything beyond.
 void FlownWeb::shorten_from(std::size_t first) {
   std::vector<std::size_t> todo{first};
@@ -74,8 +96,8 @@ void FlownWeb::shorten_from(std::size_t first) {
 void FlownWeb::recount() {
   for (auto& knot : knots_) knot.way_m = kNoWay;
   if (knots_.empty()) return;
-  knots_.front().way_m = 0.0;
-  shorten_from(0);
+  knots_[home_].way_m = 0.0;
+  shorten_from(home_);
 }
 
 bool FlownWeb::close(const Vec3& place, double radius_m) {
@@ -94,8 +116,8 @@ double FlownWeb::way_home_m() const { return knots_.empty() ? 0.0 : knots_[at_].
 std::vector<Vec3> FlownWeb::way_home() const {
   if (knots_.empty() || knots_[at_].way_m == kNoWay) return {};
   std::vector<Vec3> way{here_};
-  for (std::size_t i = at_; i != 0; i = knots_[i].next) way.push_back(knots_[i].place);
-  way.push_back(knots_.front().place);
+  for (std::size_t i = at_; i != home_; i = knots_[i].next) way.push_back(knots_[i].place);
+  way.push_back(knots_[home_].place);
   return way;
 }
 

@@ -25,6 +25,7 @@ a proxy. The flight computer's cores are slower, and the real check needs a real
 | M5 | Onboard, trip through building 1 | 0.60 core, 0.44 on an idle computer | 488 MB | 0.40 of it is vision. Depth picture to command: 7 ms |
 | M5 | Onboard, exploring building 0 for 4 minutes | 0.68 core, 0.50 on an idle computer | 478 MB | 0.47 of it is vision. Depth picture to command: 7 ms |
 | M5 | Station, exploring for 4 minutes | 0.16 core | 147 MB | Map update: 81 ms. The radio carried 27 kbit/s both ways together |
+| M6 | Onboard, exploring building 12, following and docking | 1.14 core, 0.62 on an idle computer | 480 MB | 0.74 of it is vision. Next to a second flight. Depth picture to command: 8 ms |
 
 The onboard flights in this table had the simulator to themselves. Up to M4, other programs on the PC used about 10 of its 16 threads. "On an idle computer" is what the budget counts, see D63. Flights that
 share the PC with a second flight show up to 1.3 cores for the same work, so they are not held to the budget. The longest

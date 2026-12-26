@@ -24,6 +24,8 @@ case "$mode" in
       vision=$!
     fi
     [ "$mode" = "fly" ] || set -- -p needs_vision:=false "$@"
+    # Looks for the dock when the operator is near. Without it the drone lands in front of them.
+    /ws/install/lib/buzz_onboard/marker_node &
     # Offers scans and status to the station. The flight does not depend on it.
     /ws/install/lib/buzz_onboard/link_node --ros-args -p record:=/run_out/link.bin &
     link=$!

@@ -85,21 +85,25 @@ def test_a_slow_late_and_lossy_radio_only_slows_things_down() -> None:
 def test_a_recall_during_a_dropout_is_the_first_thing_the_drone_hears() -> None:
     air, heard = Airwaves(None, np.zeros(3), np.random.default_rng(0)), []
     here = np.array([1.0, 0.0, 1.0])
+
+    def hear(request: Request | None, _: object) -> None:  # the second one is about the operator
+        heard.append(request)
+
     for seq in range(200):
         air.take(link_pb2.Scan(seq=seq, packed=bytes(900)))
     for step in range(20):
-        air.exchange(0.05 * step, here, lambda request: None)
+        air.exchange(0.05 * step, here, lambda *_: None)
     air.cut = True
     air.end.ask(Request(1, Kind.GO_TO, (1.0, 0.0, 1.0)))
-    air.exchange(1.0, here, heard.append)
+    air.exchange(1.0, here, hear)
     air.end.ask(Request(2, Kind.GO_HOME))
     for step in range(200):
-        air.exchange(1.05 + 0.05 * step, here, heard.append)
+        air.exchange(1.05 + 0.05 * step, here, hear)
     assert heard == []
     air.cut = False
     now = 11.05
     while not heard:
-        air.exchange(now, here, heard.append)
+        air.exchange(now, here, hear)
         now += 0.05
     assert heard[0] is not None and heard[0].kind is Kind.GO_HOME and now < 11.05 + 0.4
 

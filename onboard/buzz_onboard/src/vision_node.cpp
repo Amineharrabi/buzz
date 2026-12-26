@@ -8,6 +8,8 @@
 #include <mutex>
 #include <string>
 
+#include <buzz_msgs/msg/flight_status.hpp>
+#include <buzz_msgs/msg/marker.hpp>
 #include <buzz_msgs/msg/vision_status.hpp>
 #include <px4_msgs/msg/distance_sensor.hpp>
 #include <px4_msgs/msg/sensor_optical_flow.hpp>
@@ -63,6 +65,15 @@ class VisionNode : public rclcpp::Node {
         }, options);
     flow_sub_ = create_subscription<SensorOpticalFlow>("/fmu/in/sensor_optical_flow", buzz_onboard::px4_qos(),
                                                        [this](SensorOpticalFlow::ConstSharedPtr m) { on_flow(*m); }, options);
+    // Above the ledge on the operator's chest the range sensor reads 6 cm. Anywhere else that means the drone has landed, and vision is cut off.
+    flight_sub_ = create_subscription<buzz_msgs::msg::FlightStatus>("/onboard/flight_status", 5, [this](buzz_msgs::msg::FlightStatus::ConstSharedPtr m) {
+      const std::lock_guard lock(mutex_);
+      gate_.set_docking(m->phase == "docking");
+    }, options);
+    marker_sub_ = create_subscription<buzz_msgs::msg::Marker>("/onboard/marker", 10, [this](buzz_msgs::msg::Marker::ConstSharedPtr) {
+      const std::lock_guard lock(mutex_);
+      gate_.see_marker(now_s_);
+    }, options);
     odometry_pub_ = create_publisher<VehicleOdometry>("/fmu/in/vehicle_visual_odometry", buzz_onboard::px4_qos());
     status_pub_ = create_publisher<buzz_msgs::msg::VisionStatus>("/onboard/vision", 5);
   }
@@ -94,7 +105,7 @@ class VisionNode : public rclcpp::Node {
     if (const auto& o = gyro_offset_.value()) {
       RCLCPP_INFO(get_logger(), "gyro offset at rest: %.5f %.5f %.5f rad/s", (*o)[0], (*o)[1], (*o)[2]);
     } else {
-      RCLCPP_WARN(get_logger(), "never stood still, so the gyro offset is unknown and the heading will drift more");
+      RCLCPP_WARN(get_logger(), "never stood still, so vision has to work out the gyro offset in flight");
     }
     start_estimator();
   }
@@ -257,6 +268,8 @@ class VisionNode : public rclcpp::Node {
   rclcpp::Subscription<VehicleOdometry>::SharedPtr autopilot_sub_;
   rclcpp::Subscription<DistanceSensor>::SharedPtr range_sub_;
   rclcpp::Subscription<SensorOpticalFlow>::SharedPtr flow_sub_;
+  rclcpp::Subscription<buzz_msgs::msg::FlightStatus>::SharedPtr flight_sub_;
+  rclcpp::Subscription<buzz_msgs::msg::Marker>::SharedPtr marker_sub_;
   rclcpp::Publisher<VehicleOdometry>::SharedPtr odometry_pub_;
   rclcpp::Publisher<buzz_msgs::msg::VisionStatus>::SharedPtr status_pub_;
   std::future<std::unique_ptr<buzz::VisualOdometry>> starting_;  // last, so that it is waited for before the rest goes
