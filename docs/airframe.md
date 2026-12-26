@@ -41,6 +41,17 @@ no cameras or vision computer.
 - The drone is about four times quicker to rotate than PX4's x500 per unit of motor command,
   so PX4's default gains are too high. Ours start from PX4's Crazyflie airframe.
 
-## Alternative kept open
+## The 15 cm alternative
 
-A 15 cm profile will be added as a second spec file before M8, so the evaluation shows what 5 cm buys.
+`config/airframes/buzz_150.toml` is the same design with 6.35 cm propellers, twice the battery and the same computer and cameras. Same assumptions, so only the size differs:
+
+| | 10 cm | 15 cm |
+|---|---|---|
+| Weight | 75 g | 120 g |
+| Battery | 3.5 Wh | 7.0 Wh |
+| Hover power | 25 W | 34 W |
+| Hover time | 6.6 min | 9.8 min |
+| Blade tips in hover | 77 m/s | 69 m/s |
+
+What that buys in the buildings is in [results](results.md): about a minute and a half more in the air, but only a few percent more of the floor. The radio's reach stops the exploring before the battery does, and a wider drone
+keeps out of some gaps. **5 cm more are worth it for the spare weight, not for the exploring.** It was only flown in the fast tier.

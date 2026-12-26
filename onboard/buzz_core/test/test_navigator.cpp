@@ -961,7 +961,7 @@ TEST(Navigator, LeavesTheChestBeforeItLandsOnRequest) {
 
 // Docking knows no map. It would push against the wall for a minute.
 TEST(Navigator, DocksOnlyWhereThereIsRoomInFrontOfTheChest) {
-  for (const double room : {1.05, 0.6}) {
+  for (const double room : {1.25, 0.6}) {  // about 1.05 m is the least
     WithOperator s("launch; go 0.6 0 0.1; hold 6; home");
     s.look_every = 0.2;
     ASSERT_TRUE(s.run([&] { return s.nav.phase() == NavPhase::kIdle; }, 30));

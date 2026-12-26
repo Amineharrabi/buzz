@@ -13,6 +13,7 @@ from sim.fastsim.closeup import CloseConfig, CloseUp
 from sim.fastsim.drone import Reference
 from sim.fastsim.mission import STEP_S, Mission, Plan
 from sim.fastsim.wearer import FastOperator, Seen
+from sim.person.body import BodyConfig
 from sim.worldgen.building import DOCK_HEIGHT
 from sim.worldgen.scene import Scene
 from station.commander import MEETING, Request
@@ -25,7 +26,8 @@ SETTLE_S = 0.5             # once the motors have stopped, the drone has come to
 
 class Together(Mission):
     def __init__(self, scene: Scene, frame: Airframe, plan: Plan) -> None:
-        self.wearer = FastOperator(scene, plan.person, plan.noise_seed, np.random.default_rng([scene.seed, plan.noise_seed, 2]))
+        self.wearer = FastOperator(scene, plan.person, plan.noise_seed, np.random.default_rng([scene.seed, plan.noise_seed, 2]),
+                                   config=BodyConfig.for_drone(frame.geometry.outer_width_m))
         super().__init__(scene, frame, plan)
         close, rng = CloseConfig(), np.random.default_rng([scene.seed, plan.noise_seed, 4])
         drawn = float(rng.uniform(0.0, close.most_push_of_air))

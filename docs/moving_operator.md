@@ -13,19 +13,22 @@ Numbers marked (assumed) are placeholders until measured on something real. Wher
 
 ## Measured
 
-Full simulator, 26 December, one trial per building, with the operator standing and swaying. Every drone that sat in the dock was within 5 mm of the middle in the end.
+Full simulator, 26 December, one trial per building, with the operator standing and swaying. Nobody was touched.
 
-| Air | Trials | Seated | Within 2 cm already on the way down | At the first try |
-|---|---|---|---|---|
-| clear | 10 | 10 | 8 | 4 |
-| thick dust | 6 | 4 | 4 | 2 |
+| Air | Trials | Docked within 2 cm | At the first try |
+|---|---|---|---|
+| clear | 10 | 10 | 5 |
+| thick dust | 6 | 5 | 4 |
+| **together** | **16** | **15 (94%)** | **9** |
 
-So the goal of 90% is met in clear air if the guides may help, and missed otherwise. Sixteen trials are few: the true rate in clear air may be anything from about 70% up.
+Every drone in the dock was within 1 cm of the middle in the end, and within 2 cm already on the way down, before the guides could help. The goal was 90%. Sixteen trials are few: the true rate may be anything from about 70% to nearly 100%.
+The one failure never found the markers in dust and landed 1.3 m in front of the operator.
 
 - **Walking operator** (`dock-walking`): met to within 0.45 and 0.67 m in two flights, never more than 2.1 m behind, then docked.
 - **Operator who has left** (`dock-leave`): found 10 m down the street, docked at the first try.
 - **No radio** (`dock-link`): landed 1.2 m from where it last knew the operator.
-- **Fast tier, before the last changes to the dock:** 68 of 72 standing trials within 2 cm. The drone met the walking operator in all 32 missions that could show it, and lost them again in 13.
+- **Fast tier:** 22 of 23 missions with an operator who walks into the building ended within 2 cm ([results](results.md)). In an earlier batch the drone met the walking operator in all 32 missions that could show it, but lost them
+  again for a while in 13.
 
 **Known to go wrong:** if the operator steps forward while the drone hovers above the ledge, its guards touch the board nearly every time. If they set off in the last 0.3 s before touchdown, it still sits down.
 

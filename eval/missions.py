@@ -62,7 +62,7 @@ def judged(flight: Mission) -> dict[str, Any]:
     rows, zero = np.array(flight.rows), np.zeros(len(flight.rows))
     turned = np.stack([np.cos(rows[:, 4] / 2), zero, zero, np.sin(rows[:, 4] / 2)], -1)
     dock = judge_dock(Track.of(rows[:, 0], rows[:, 1:4], turned, rows[:, 5:8], np.unwrap(rows[:, 8]), flight.events),
-                      flight.known_s if happened(result, NO_NEWS) else math.inf)
+                      flight.known_s if happened(result, NO_NEWS) else math.inf, flight.wearer.config)
     return {**result, "dock": asdict(dock), "returned": dock.seated or is_beside(result, dock)}
 
 

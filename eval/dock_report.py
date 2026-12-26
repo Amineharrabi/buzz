@@ -168,12 +168,12 @@ def _to_the_body(track: Track, phase: np.ndarray, config: BodyConfig) -> tuple[f
         return math.inf, "", "", math.inf
     over = np.abs(track.seen[:, :2]).max(axis=1) < config.guides_open_m / 2
     seating = over & (np.isin(phase, ("climbing", "docking")) | (track.time_s >= sits))
-    gaps = []
+    gaps, size = [], np.array([config.drone_width_m, config.drone_width_m, config.drone_height_m])
     for part, counts in (([s for s in body if s.kind not in GEAR], flown), ([s for s in body if s.kind in GEAR], flown & ~seating)):
         for doing in np.unique(phase[counts]):
             rows = counts & (phase == doing)
-            gaps.append((*closest_approach(part, track.seen[rows], track.turned[rows]), str(doing)))
-    return *min(gaps), closest_approach(body, track.seen[-1:], track.turned[-1:])[0]
+            gaps.append((*closest_approach(part, track.seen[rows], track.turned[rows], size), str(doing)))
+    return *min(gaps), closest_approach(body, track.seen[-1:], track.turned[-1:], size)[0]
 
 
 def _longest(t: np.ndarray, holds: np.ndarray) -> float:

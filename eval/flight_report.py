@@ -60,16 +60,16 @@ def _matrices(q: np.ndarray) -> np.ndarray:
                      np.stack([2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y)], -1)], -2)
 
 
-def _hull_points() -> np.ndarray:
+def _hull_points(hull: np.ndarray) -> np.ndarray:
     """A 5 mm grid through the drone, so that not even a thin wire fits between the points."""
-    axes = [np.linspace(-side / 2, side / 2, round(side / 0.005) + 1) for side in HULL]
+    axes = [np.linspace(-side / 2, side / 2, round(side / 0.005) + 1) for side in hull]
     return np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3)
 
 
-def closest_approach(solids: Sequence[Solid], position: np.ndarray, q: np.ndarray) -> tuple[float, str]:
+def closest_approach(solids: Sequence[Solid], position: np.ndarray, q: np.ndarray, size: np.ndarray = HULL) -> tuple[float, str]:
     """Smallest gap between the drone's hull and anything solid, and what it was. Zero means contact."""
-    hull, turn = _hull_points(), _matrices(q)
-    radius = float(np.linalg.norm(HULL / 2))
+    hull, turn = _hull_points(size), _matrices(q)
+    radius = float(np.linalg.norm(size / 2))
     best, name = math.inf, ""
     for solid in solids:
         box = np.linalg.norm(np.maximum(np.abs(position - np.array(solid.centre)) - half_extent(solid), 0), axis=1)

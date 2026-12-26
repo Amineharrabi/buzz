@@ -587,8 +587,9 @@ void Navigator::step_climb(double dt) {
   // Out of the dock and away from the operator's face, before anything else.
   const double most = config_.dock_height_m > 0.0 ? config_.leave_dock_m : 0.0;
   // Not while the motors are still spinning up, which takes a second or more: it would drag the drone over the guides of the dock.
-  const bool out = left_dock_m_ > 0.0 || state_.position.z - takeoff_.z > 0.6 * rise;
-  if (climb_height_ >= rise && out) left_dock_m_ = std::min(most, left_dock_m_ + config_.climb_speed * dt);
+  // But as soon as it is out of them it has to get away: the air in front of the chest pushes it back towards the board.
+  const bool out = left_dock_m_ > 0.0 || state_.position.z - takeoff_.z > config_.guides_m;
+  if (most > 0.0 && out) left_dock_m_ = std::min(most, std::max(left_dock_m_, config_.first_step_m) + config_.climb_speed * dt);
   const Vec3 ahead{std::cos(home_yaw_), std::sin(home_yaw_), 0.0};
   const Vec3 wanted = takeoff_ + Vec3{left_dock_m_ * ahead.x, left_dock_m_ * ahead.y, climb_height_};
   follower_.hold(wanted, home_yaw_);

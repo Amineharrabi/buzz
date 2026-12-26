@@ -59,6 +59,8 @@ std::string_view to_string(HomeCause cause);
 struct NavConfig {
   double height_m{1.0};              // above the floor
   double dock_height_m{0.0};         // the drone starts in the dock, this high above the floor. 0: it starts on the floor
+  double guides_m{0.028};            // so high above its seat the drone is clear of the guides
+  double first_step_m{0.10};         // then the setpoint jumps this far ahead at once, about as much as the drone lags
   double dock_lamp{0.3};             // brightest the lamp gets above the dock
   double dock_lamp_m{0.4};           // and so far out it may shine at full power again
   double leave_dock_m{0.8};          // from the dock it first flies this far straight ahead, away from the operator

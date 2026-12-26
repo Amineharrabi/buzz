@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 928 344" font-family="system-ui, sans-serif" font-size="12">
+<rect width="928" height="344" fill="#ffffff"/>
+<circle cx="133" cy="18" r="5" fill="#257de0"/>
+<text x="144" y="22" fill="#191919">10 cm drone</text>
+<circle cx="229" cy="18" r="5" fill="#f47230"/>
+<text x="240" y="22" fill="#191919">15 cm drone</text>
+<text x="334" y="22" fill="#666666">dot: median of 24 buildings, line: the middle half of them</text>
+<text x="128" y="50" fill="#191919" font-weight="600">Explored, % of the floor</text>
+<line x1="128.0" y1="66" x2="128.0" y2="304" stroke="#e7e7e7"/>
+<text x="128.0" y="322" fill="#666666" text-anchor="middle">0</text>
+<line x1="187.0" y1="66" x2="187.0" y2="304" stroke="#e7e7e7"/>
+<text x="187.0" y="322" fill="#666666" text-anchor="middle">25</text>
+<line x1="246.0" y1="66" x2="246.0" y2="304" stroke="#e7e7e7"/>
+<text x="246.0" y="322" fill="#666666" text-anchor="middle">50</text>
+<line x1="305.0" y1="66" x2="305.0" y2="304" stroke="#e7e7e7"/>
+<text x="305.0" y="322" fill="#666666" text-anchor="middle">75</text>
+<line x1="364.0" y1="66" x2="364.0" y2="304" stroke="#e7e7e7"/>
+<text x="364.0" y="322" fill="#666666" text-anchor="middle">100</text>
+<line x1="241.0" y1="87" x2="330.3" y2="87" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="279.2" cy="87" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="339.3" y="91" fill="#191919">64%</text>
+<line x1="242.1" y1="105" x2="361.4" y2="105" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="290.1" cy="105" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="370.4" y="109" fill="#191919">69%</text>
+<line x1="245.3" y1="133" x2="335.9" y2="133" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="275.7" cy="133" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="344.9" y="137" fill="#191919">63%</text>
+<line x1="265.3" y1="151" x2="364.0" y2="151" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="287.8" cy="151" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="373.0" y="155" fill="#191919">68%</text>
+<line x1="174.9" y1="179" x2="233.1" y2="179" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="190.7" cy="179" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="242.1" y="183" fill="#191919">27%</text>
+<line x1="181.3" y1="197" x2="282.9" y2="197" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="209.1" cy="197" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="291.9" y="201" fill="#191919">34%</text>
+<line x1="176.3" y1="225" x2="213.1" y2="225" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="188.1" cy="225" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="222.1" y="229" fill="#191919">25%</text>
+<line x1="179.0" y1="243" x2="232.1" y2="243" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="183.8" cy="243" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="241.1" y="247" fill="#191919">24%</text>
+<line x1="181.5" y1="271" x2="222.4" y2="271" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="204.5" cy="271" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="231.4" y="275" fill="#191919">32%</text>
+<line x1="177.3" y1="289" x2="232.1" y2="289" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="205.6" cy="289" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="241.1" y="293" fill="#191919">33%</text>
+<text x="398" y="50" fill="#191919" font-weight="600">Flight time, minutes</text>
+<line x1="398.0" y1="66" x2="398.0" y2="304" stroke="#e7e7e7"/>
+<text x="398.0" y="322" fill="#666666" text-anchor="middle">0</text>
+<line x1="457.0" y1="66" x2="457.0" y2="304" stroke="#e7e7e7"/>
+<text x="457.0" y="322" fill="#666666" text-anchor="middle">2.5</text>
+<line x1="516.0" y1="66" x2="516.0" y2="304" stroke="#e7e7e7"/>
+<text x="516.0" y="322" fill="#666666" text-anchor="middle">5</text>
+<line x1="575.0" y1="66" x2="575.0" y2="304" stroke="#e7e7e7"/>
+<text x="575.0" y="322" fill="#666666" text-anchor="middle">7.5</text>
+<line x1="634.0" y1="66" x2="634.0" y2="304" stroke="#e7e7e7"/>
+<text x="634.0" y="322" fill="#666666" text-anchor="middle">10</text>
+<line x1="506.1" y1="87" x2="517.9" y2="87" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="510.9" cy="87" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="526.9" y="91" fill="#191919">4.8</text>
+<line x1="514.9" y1="105" x2="572.8" y2="105" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="543.0" cy="105" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="581.8" y="109" fill="#191919">6.1</text>
+<line x1="505.5" y1="133" x2="519.3" y2="133" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="515.0" cy="133" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="528.3" y="137" fill="#191919">5.0</text>
+<line x1="516.2" y1="151" x2="573.7" y2="151" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="535.8" cy="151" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="582.7" y="155" fill="#191919">5.8</text>
+<line x1="477.6" y1="179" x2="523.5" y2="179" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="513.6" cy="179" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="532.5" y="183" fill="#191919">4.9</text>
+<line x1="526.0" y1="197" x2="585.5" y2="197" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="559.0" cy="197" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="594.5" y="201" fill="#191919">6.8</text>
+<line x1="429.0" y1="225" x2="433.7" y2="225" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="430.9" cy="225" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="442.7" y="229" fill="#191919">1.4</text>
+<line x1="430.0" y1="243" x2="433.4" y2="243" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="432.0" cy="243" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="442.4" y="247" fill="#191919">1.4</text>
+<line x1="431.8" y1="271" x2="439.1" y2="271" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="434.3" cy="271" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="448.1" y="275" fill="#191919">1.5</text>
+<line x1="431.2" y1="289" x2="437.1" y2="289" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="434.0" cy="289" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="446.1" y="293" fill="#191919">1.5</text>
+<text x="668" y="50" fill="#191919" font-weight="600">Battery left above the 20% reserve, %</text>
+<line x1="668.0" y1="66" x2="668.0" y2="304" stroke="#e7e7e7"/>
+<text x="668.0" y="322" fill="#666666" text-anchor="middle">0</text>
+<line x1="727.0" y1="66" x2="727.0" y2="304" stroke="#e7e7e7"/>
+<text x="727.0" y="322" fill="#666666" text-anchor="middle">20</text>
+<line x1="786.0" y1="66" x2="786.0" y2="304" stroke="#e7e7e7"/>
+<text x="786.0" y="322" fill="#666666" text-anchor="middle">40</text>
+<line x1="845.0" y1="66" x2="845.0" y2="304" stroke="#e7e7e7"/>
+<text x="845.0" y="322" fill="#666666" text-anchor="middle">60</text>
+<line x1="904.0" y1="66" x2="904.0" y2="304" stroke="#e7e7e7"/>
+<text x="904.0" y="322" fill="#666666" text-anchor="middle">80</text>
+<line x1="723.3" y1="87" x2="741.5" y2="87" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="734.1" cy="87" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="750.5" y="91" fill="#191919">22%</text>
+<line x1="726.2" y1="105" x2="785.5" y2="105" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="756.8" cy="105" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="794.5" y="109" fill="#191919">30%</text>
+<line x1="720.8" y1="133" x2="742.1" y2="133" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="727.3" cy="133" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="751.1" y="137" fill="#191919">20%</text>
+<line x1="724.9" y1="151" x2="784.0" y2="151" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="763.9" cy="151" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="793.0" y="155" fill="#191919">32%</text>
+<line x1="714.2" y1="179" x2="784.8" y2="179" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="729.7" cy="179" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="793.8" y="183" fill="#191919">21%</text>
+<line x1="713.0" y1="197" x2="774.0" y2="197" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="739.8" cy="197" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="783.0" y="201" fill="#191919">24%</text>
+<line x1="851.5" y1="225" x2="859.0" y2="225" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="855.9" cy="225" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="868.0" y="229" fill="#191919">64%</text>
+<line x1="869.1" y1="243" x2="872.8" y2="243" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="870.5" cy="243" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="881.8" y="247" fill="#191919">69%</text>
+<line x1="843.4" y1="271" x2="854.4" y2="271" stroke="#257de0" stroke-width="2" stroke-linecap="round"/>
+<circle cx="850.6" cy="271" r="5" fill="#257de0" stroke="#ffffff" stroke-width="2"/>
+<text x="863.4" y="275" fill="#191919">62%</text>
+<line x1="865.4" y1="289" x2="871.4" y2="289" stroke="#f47230" stroke-width="2" stroke-linecap="round"/>
+<circle cx="868.3" cy="289" r="5" fill="#f47230" stroke="#ffffff" stroke-width="2"/>
+<text x="880.4" y="293" fill="#191919">68%</text>
+<text x="114" y="100" fill="#191919" text-anchor="end">normal</text>
+<text x="114" y="146" fill="#191919" text-anchor="end">dark</text>
+<text x="114" y="192" fill="#191919" text-anchor="end">dust</text>
+<text x="114" y="238" fill="#191919" text-anchor="end">link loss</text>
+<text x="114" y="284" fill="#191919" text-anchor="end">moving operator</text>
+</svg>

@@ -38,7 +38,9 @@ class MarkerNode : public rclcpp::Node {
  public:
   MarkerNode() : Node("marker"), family_(tag36h11_create()), detector_(apriltag_detector_create()) {
     apriltag_detector_add_family_bits(detector_.get(), family_.get(), 1);
-    detector_->quad_decimate = 1.0F;  // at half size the marker would only be found from half the distance
+    // At full size a picture takes 30 ms on an idle desktop core, with 20 pictures a second. On a busy computer the markers then came too late and counted
+    // as gone. This way it takes 11, and the 9 cm marker is still found from 1.3 m away. Corners are always refined at full size.
+    detector_->quad_decimate = 1.5F;
     detector_->nthreads = 1;
     camera_.focal_px = declare_parameter("focal_px", camera_.focal_px);
     camera_.middle_u = declare_parameter("middle_u", camera_.middle_u);

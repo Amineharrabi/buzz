@@ -673,6 +673,7 @@ The first version followed the published numbers and failed in the full simulato
 | Vision had nothing to hold on to in front of a white board and a smooth chest | Black specks printed around the markers, and a vest with pockets and straps on the simulated operator |
 | A slip of 3 cm to the side, and both small markers were out of the picture | Five small markers in a row instead of two |
 | The drone sat 3 cm off, towards the chest, the only side without a guide | Guides on all four sides |
+| The markers were clear in the picture, but the detector took 30 ms for each and fell behind | It looks at two thirds of the resolution, which takes 11 ms. After that 15 instead of 14 of 16 trials ended in the seat, and 9 instead of 6 at the first try |
 | The lamp at full power 10 cm in front of the board blinded the cameras. In dust it switched itself off, and the board vanished in the haze | While docking, the lamp follows the distance and not the brightness |
 
 ## D69. What the drone may believe in front of a chest
@@ -695,3 +696,9 @@ Both tiers use the same judge (`eval/dock_report.py`), and only the truth from t
 - **Met:** within 1.5 m of the dock while the operator walked and the drone was on its way home. More than 3 m away for more than 5 s after that means it has lost them again.
 - **Touched:** any contact with the operator's body or the board. Ledge and guides are meant to be touched while it seats itself.
 - A flight in which nobody walked, or the drone never came near, proves nothing about meeting, and says so.
+
+## D72. How the conditions are compared
+`python buzz.py eval` flies the same 24 buildings lit, dark, dusty, with a radio that fails for good, and with an operator who walks about, each with a 10 cm and a 15 cm drone. Only the condition changes, not the building.
+The 15 cm drone keeps 2.5 cm more distance and gets a dock of its size. It exists in the fast tier only: a second airframe in PX4 would have to be tuned first, and nobody plans to build it yet.
+
+The two tiers are never added up. Where they differ, the page shows it: in dust the full simulator explored 12% of three buildings, the fast tier 34% of all 24.

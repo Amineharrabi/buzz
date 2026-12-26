@@ -1,16 +1,45 @@
 # Buzz
 
-Software for a 10 cm indoor scout drone, developed in simulation first. The drone launches from a dock on the
-operator's chest, explores a building without GPS, maps it, and comes back by itself.
+Software for a 10 cm drone that scouts a damaged building on its own. It starts from a dock on the operator's chest, explores without GPS, draws a map, and comes
+back to the operator, wherever they have walked in the meantime. **Everything here is simulated.** No drone has been built yet.
 
-Scouting, perception and navigation only. A heat marker on the map is the most the thermal camera does.
+![The design, 10 cm wide](docs/pictures/drone-front.png)
 
-**Status: M5, a radio that fails.** The drone flies on its own stereo cameras and motion sensor, with no GPS and no
-compass. The station turns its depth pictures into a floor plan per storey, takes the drift out, and sends it to where most is
-still unseen. The drone comes home by itself: when the building is explored, when the operator recalls it, when just enough
-battery is left, when the radio link or its vision fails, and also when the way it came is blocked. Drone and station talk over
-a simulated radio that walls weaken. After a gap the drone sends what the station missed, and RECALL always goes first. The link is
-**not encrypted yet**: [security.md](docs/security.md) is a design.
+*The design, built from the numbers in [buzz_100.toml](config/airframes/buzz_100.toml) and rendered by the simulator, unretouched. The squares on the ruler are 1 cm wide.*
+
+Buzz scouts, sees and finds its way, and nothing else. It carries no payload and does not identify people.
+
+## What it does so far
+
+| | |
+|---|---|
+| ![A flight in 3D](docs/pictures/flight-3d.png) | ![The map of the same flight](docs/pictures/flight-map.png) |
+| A recorded flight, with the roof taken off. Dots: the true path, from blue to red | The map the station drew of it. Blue: true walls. Red: true path |
+
+- **Flies on its own cameras.** Two small cameras and a motion sensor tell it where it is, usually to within 1 to 2% of the way.
+- **Explores and draws a floor plan per storey**, and turns back while there is enough battery left to get home.
+- **Comes home alone** when the radio fails, vision fails, the battery runs low, the way back is blocked, or the operator calls it.
+- **Finds an operator who has walked on**, waits until they stand still, and lands on their chest: within 2 cm in 15 of 16 trials.
+
+![What the drone sees while it docks](docs/pictures/docking.png)
+
+*Coming home, through the drone's own camera: from 1.2 m, half a metre and 10 cm in front of the operator's chest. The large marker shows the way, the small ones the last centimetres, and the specks give its
+vision something to hold on to.*
+
+![A flight that ends on an operator who has walked on](docs/pictures/dock-walking.png)
+
+*Another recorded flight. It started outside (blue). Meanwhile the operator walked into the building, and the drone landed on their chest in the back room (red).*
+
+How well all this works, with numbers for darkness, dust, a failing radio and a walking operator: **[results](docs/results.md)**.
+
+## What does not work yet
+
+- **Thick dust.** The drone explores little in it, and once touched a pane of glass.
+- **It may touch the operator.** If they step forward while the drone hovers right above the dock, its guards touch the board on their chest. The blade tips are fast enough to cut (see
+  [docking numbers](docs/docking_numbers.md)). Nobody should try this on a person before it has worked on a dummy many times.
+- **Exploring ends where the radio does**, because the station chooses the goals.
+- **The radio link is not encrypted.** [security.md](docs/security.md) is a design.
+- **The phone page** (map, video, four big buttons) is not part of this repository yet.
 
 ## Requirements
 
@@ -34,14 +63,19 @@ python buzz.py go --world 7  # fly to a goal in building 7 and back, on the dron
                              # add --level 1 for a goal upstairs
 python buzz.py scout --world 8 # explore building 8 until the drone has to come home (5 to 8 minutes)
                              # add --recall-after 40 to call it back early
+                             # add --operator follow to start from the chest of somebody who walks about, and dock there again
 python buzz.py test unit     # unit tests
 python buzz.py test fast     # 168 whole missions without the simulator: 24 buildings, 7 kinds of trouble (about 15 minutes)
                              # add --world 3 --fault blocked to fly only one
                              # add --radio-kbit 100 --radio-delay-ms 300 --radio-loss 0.3 for a bad radio. scout knows these too
+                             # add --operator stand follow tour leave for missions that end in the dock
 python buzz.py test maps     # map all 24 buildings without the simulator, with 1% drift (about 2 minutes, the first time 6)
-python buzz.py test sim      # 25 simulated flights, two at a time except for the three that measure CPU (30 to 45 minutes)
-                             # add hover, fail, go, up or scout to fly only one group, or --flight go-04 for a single one
+python buzz.py test sim      # 30 simulated flights, two at a time except for those that measure CPU (40 to 60 minutes, on a quiet computer)
+                             # add hover, fail, go, up, scout or dock to fly only one group, or --flight go-04 for a single one
                              # add --pace 0.5 to simulate at half speed on a busy computer. go and scout know this too
+                             # test sim dock --repeat 20 works out how often it docks on somebody who stands
+python buzz.py eval          # fly 240 missions under five conditions with two sizes of drone, and write docs/results.md (about 25 minutes)
+                             # add --full for 15 flights of the full simulator as well
 python buzz.py bench         # camera rendering speed
 ```
 
@@ -87,16 +121,31 @@ docker run --rm -v ./eval/runs/<run>:/run -v ./build:/out buzz/onboard replay /o
 docker run --rm -v .:/buzz:ro -w /buzz --entrypoint python3 buzz/sim -m eval.vio_report build/estimate.csv eval/runs/<run>/truth.csv
 ```
 
+## Pictures
+
+The pictures on this page come from the simulator that flies the drone. To make them again, or from a flight of your own (without an NVIDIA card leave out the GPU options and add `--mode cpu`):
+
+```
+docker run --rm --gpus all --device /dev/dxg -v /usr/lib/wsl:/usr/lib/wsl:ro -e LD_LIBRARY_PATH=/usr/lib/wsl/lib -v .:/buzz:ro -v ./build:/out -w /buzz --entrypoint python3 buzz/sim \
+  -m sim.pictures flight eval/runs/<run> /out/flight.png --turn 28
+```
+
+`-m sim.pictures drone config/airframes/buzz_100.toml /out` draws the drone. The map of every flight is `map.png` in its folder.
+
 ## Layout
 
 | Folder | What it holds |
 |---|---|
 | `onboard/` | Runs on the drone. `buzz_core` holds the decisions in plain C++, `buzz_vio` wraps OKVIS2-X, `buzz_onboard` connects both to ROS 2 |
-| `station/` | Runs on the operator's computer: mapping, exploration, and later the phone server. Needs no ROS |
-| `ui/` | Phone web app (from M7) |
+| `station/` | Runs on the operator's computer: mapping, exploration, and where the operator is. Needs no ROS |
 | `interfaces/` | Messages between the layers |
-| `sim/` | Building generator, sensor faults, battery, drone model, truth recorder, benchmark, the radio in `link/`, and the fast tier in `fastsim/` |
+| `sim/` | Building generator, sensor faults, battery, drone model, truth recorder, benchmark, the radio in `link/`, the walking operator with the dock in `person/`, and the fast tier in `fastsim/` |
 | `eval/` | Judges flights using simulator truth |
 | `runner/` | Starts and watches test flights |
 | `config/` | Airframe specs, and the visual odometry settings generated from them |
-| `docs/` | [Decisions](docs/decisions.md), [airframe](docs/airframe.md), [worlds](docs/worlds.md), [interfaces](docs/interfaces.md), [security](docs/security.md), [budgets](docs/budgets.md), [machine](docs/machine.md) |
+| `docs/` | [Decisions](docs/decisions.md), [airframe](docs/airframe.md), [worlds](docs/worlds.md), [interfaces](docs/interfaces.md), [security](docs/security.md), [budgets](docs/budgets.md), [machine](docs/machine.md), [walking operator and dock](docs/moving_operator.md), [results](docs/results.md) |
+
+## Built on
+
+[PX4](https://github.com/PX4/PX4-Autopilot), [Gazebo](https://gazebosim.org), [ROS 2](https://docs.ros.org), [OKVIS2-X](https://github.com/ethz-mrl/OKVIS2-X) for visual odometry,
+[OctoMap](https://github.com/OctoMap/octomap) and [AprilTag](https://github.com/AprilRobotics/apriltag). They are fetched when the images are built and are not part of this repository.
