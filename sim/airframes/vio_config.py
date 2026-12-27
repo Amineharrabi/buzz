@@ -61,7 +61,7 @@ imu_parameters:
     sigma_a_c: 1.0e-2
     sigma_bg: 0.01
     sigma_ba: 0.1
-    sigma_gw_c: 2.0e-5
+    sigma_gw_c: 3.0e-4  # free enough to follow a sensor that warms up in flight, see D81
     sigma_aw_c: 1.0e-3
     g: 9.8
     g0: [0.0, 0.0, 0.0]

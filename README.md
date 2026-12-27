@@ -48,8 +48,9 @@ How well all this works, with numbers for darkness, dust, a failing radio and a 
 
 ## What does not work yet
 
-- **Two of the 33 test flights fail**, `dock-follow` and `dock-link`: the operator walks away through the building while the drone explores, and the drone's map ends up shifted or bent. 54 to 88% of the
-  walls were within 15 cm in the last flights, and 90% are asked for. In `dock-follow` the drone still docked, in `dock-link` it landed 1.3 to 1.7 m from the operator.
+- **`dock-follow` often fails.** The operator walks away through a dusty building while the drone explores. In 2 of the last 3 flights 94 and 98% of the walls were within 15 cm, in the third only 69%, and 90% are asked for
+  ([why](docs/decisions.md)). In the dust the drone also loses sight of the dock, and once it gave up after six tries.
+- **Two more of the 33 test flights fail now and then:** `darkness` by its map, and `dock-stand` by coming down 26 mm beside the middle of the seat instead of 20.
 - **Glass.** The depth camera does not see it. In one of 5 flights through building 17, in clean air, the drone leaned on a pane for 5 s and then brushed a wall.
 - **Thick dust.** The drone explores little in it, and once touched a pane of glass.
 - **It may touch the operator.** If they step forward while the drone hovers right above the dock, its guards touch the board on their chest. The blade tips are fast enough to cut (see

@@ -557,13 +557,13 @@ Vision could adjust the offset more freely. Replays of recorded flights with dif
 
 | `sigma_gw_c` | Offset constant | Fades as in the simulator | Sensor warms by 10 K |
 |---|---|---|---|
-| 2e-5, as now | **0.8** degrees | 1.4 | 2.6 |
+| 2e-5, as it was then | **0.8** degrees | 1.4 | 2.6 |
 | 1e-4 | 0.9 | 1.5 | 1.8 |
 | 3e-4 | 1.3 | 1.4 | **0.5** |
 
 The long recording from building 4 is left out: vision came apart in 2 of its 6 replays, whatever the setting.
 
-So for now it makes no difference, and the setting stays. **If the real sensor warms up by more than a few kelvin in flight, set it to 3e-4.**
+So for now it makes no difference, and the setting stays. **If the real sensor warms up by more than a few kelvin in flight, set it to 3e-4.** These replays lasted about a minute. Over five minutes it does make a difference, so it is 3e-4 since D81.
 
 **The limit for goals was changed after this flight.** A fixed 0.30 m was chosen for goals about 10 m away. This one was 19 m away, and the
 error was 1.6% of the way, within the 2% drift target. Goals are now judged like landings: 0.30 m, or 2% of the way flown there if that is more.
@@ -684,7 +684,7 @@ The first version followed the published numbers and failed in the full simulato
 
 ## D70. A drone that starts from a chest never stands still
 Up to M5 the drone measured the offset of its gyro on the floor before takeoff. On a swaying operator that never works, and with the setting for a known offset the heading was 5 degrees off after a flight. Now vision works the offset out in flight,
-with the loose setting that D58 had already tried: 0 to 1 degree in most flights.
+with the loose setting that D58 had already tried: 0 to 1 degree in most flights. Since D81 every flight uses this setting.
 
 The station had the same blind spot. It took the takeoff point for the ground, so its floor plans were cut 1.4 m too high, every room was drawn as one obstacle, and the drone explored little. No test of the fast tier had noticed, because they only looked
 at the docking. The station is now told the height of the dock, to within 0.3 m.
@@ -753,7 +753,64 @@ In the dock, SCOUT and PEEK have always been confirmed by the launch they lead t
 
 So 31 of 33 have passed at least once, and two have not. The older recordings of the same flights were judged again by the same rules, to see whether M7 had made anything worse. It had not, as far as so few flights can tell:
 
-- **`dock-link` and `dock-follow` fail by their map.** Before M7, 0 of 2 and 2 of 6 recordings pass. So this was open when M6 was finished, and should have been written down then. In both, vision drifts by 2 to 8% of the way instead of about 1%. The cause is not known yet.
+- **`dock-link` and `dock-follow` fail by their map.** Before M7, 0 of 2 and 2 of 6 recordings pass. So this was open when M6 was finished, and should have been written down then. In both, vision drifts by 2 to 8% of the way instead of about 1%. The cause was found later, see D80.
 - **`scout-upstairs` leaned on a pane of glass** for 5 s, once in 5 flights through building 17. The drone does not notice yet that it is pushing against something it cannot see.
 - **`scout-blind` landed 0.71 m off**, once in 5 flights. With dead cameras its odometry was right to 2 cm for 45 s, but the map had been matched 0.7 m too far along a wall before (see D66).
 - **`dock-stand` found nothing to hold on to** with its cameras once, went home by itself and docked.
+
+## D80. Why the maps were bent: vision forgot the gyro offset
+In `dock-link` the drone's heading turned away by 12 to 46 degrees, and 12 to 46% of the walls were drawn in the wrong place. Suspected and ruled out by looking at the recordings:
+
+- **Somebody walking through the picture.** They stood still until 60 s. The heading was off by 8 degrees before that, mostly while they were out of sight.
+- **The building.** Flights from the floor in the same building ended about 1 degree off.
+- **Working the offset out in flight as such (D70).** Replayed without interruption, the same recording stayed within 2 degrees, three times out of three.
+
+What it was: after 3 s without a usable picture, vision starts again in flight. On a flight from a chest nothing had been measured at rest, so the new estimator began with an unknown offset, and it was thrown into the poor view that had stopped the last one.
+A recording of `dock-link`, replayed from its restart at 58 s on:
+
+| The new estimator starts with | Offset it settles on, true is 0.7 mrad/s | Heading after 42 s |
+|---|---|---|
+| nothing, as before | -17 to -25 | 45 and 52 degrees off |
+| what the last one had learned, trusted to 0.3 mrad/s, as now | 0.5 to 0.9 | 0.0 to 0.8 |
+| the same, trusted to 1 mrad/s | 0.4 to 0.8 | 0.1 to 1.5 |
+| the same, trusted to 3 mrad/s | -1 to -6 | 5 to 19 |
+| the true offset | 0.65 | 0.0 and 0.1 |
+
+It called its own tracking good all the time. Now the drone remembers what vision has worked out (`onboard/buzz_core/src/learned_offset.cpp`) and hands it to the next estimator. An offset beyond 15 mrad/s is not believed.
+
+| `dock-link` in flight | Before, 27 December | Now |
+|---|---|---|
+| Passed, not counting void ones | 0 of 3 | 5 of 5 |
+| Walls within 15 cm | 54 to 88% | 92 to 97% |
+| Heading at the end | 12 to 46 degrees off | 2 to 10 |
+
+`dock-follow` had another cause as well, see D82.
+
+## D81. An offset measured before takeoff goes out of date
+Looking for D80 showed a second, slower error. A flight from the floor measured the gyro offset at rest and then held on to it, but the offset changes as the sensor warms up. In 11 of 59 kept flights from the floor the heading ended more than
+10 degrees off, in the worst one 30. The maps hardly suffered, because the drone keeps lining itself up with the walls it has already mapped.
+
+`sigma_gw_c` says how quickly the offset may change. A recorded flight of 5 minutes, replayed as a whole, twice for each setting. In the first column an offset of 5 mrad/s, fading like the one of the simulated sensor, was added to the recording:
+
+| `sigma_gw_c` | Heading at the end, offset about 5 mrad/s | Heading at the end, offset about 0.8 mrad/s as recorded |
+|---|---|---|
+| 2e-5, as before | 22.3 and 22.9 degrees off | 3.1 and 2.9 |
+| 1e-4 | 5.5 and 6.2 | 2.4 and 2.9 |
+| 3e-4, as now | 1.2 and 0.5 | 2.0 and 1.8 |
+
+So there is one setting for all flights now, and a restart takes what vision has learned in flight before what was measured at rest.
+
+It has a price. Replays of 60 to 72 s with an offset that was right to begin with ended up to 2 degrees worse with the loose setting, as vision follows its own errors a little.
+
+All 33 flights with D80 and D81: 30 passed. In the 23 of them that measure the offset at rest, the heading ended 1.5 degrees off on average. Older flights of the same names: 2.2. The long ones gain most: `scout-00` 3 degrees instead of 2 to 24,
+`scout-upstairs` 4 instead of 3 to 28. Not all do: `go-22-up1` ended 9.2 degrees off, and 0.4 to 7.0 before. Each was flown once with the new setting, so this is a hint and not a proof. The three that failed:
+
+- **`dock-follow`** by its map, 69% of the walls within 15 cm (D82).
+- **`dock-stand`** came down 26 mm off the middle of the seat instead of 20, and the guides put it right. That happened before as well.
+- **`darkness`** by its map, 89%. It fails like this now and then since M7: with dead cameras the drone lies on the floor, believes that it slides on, and does not notice that it has landed.
+
+## D82. The map correction can jump to a wrong place while vision is lost
+In the last `dock-follow` the position from vision was never more than 0.2 m off while its map was being bent. The error came from the drone lining itself up with its own map: within 2 s, while vision was starting again, the correction moved
+by 0.5 m to a place that fitted better and was wrong. The drone then flew 0.4 m the other way to "hold" its position, and drew the next rooms there.
+
+In 313 kept flights of 26 and 27 December the correction jumped by 0.2 m or more within a second 24 times while vision was lost. 2 of these jumps brought the drone nearer to its true place, 9 took it further away, and the others made little difference.

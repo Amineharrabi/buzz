@@ -19,6 +19,7 @@
 #include <sensor_msgs/msg/imu.hpp>
 
 #include "buzz/gyro_offset.hpp"
+#include "buzz/learned_offset.hpp"
 #include "buzz/vision_gate.hpp"
 #include "buzz/visual_odometry.hpp"
 #include "px4.hpp"
@@ -83,11 +84,20 @@ class VisionNode : public rclcpp::Node {
   // the flow sensor must be watched all the time, above all while vision is lost.
   void start_estimator() {
     const int run = ++run_;
-    starting_ = std::async(std::launch::async, [this, run, offset = gyro_offset_.value(), old = std::shared_ptr(std::move(estimator_))]() mutable {
+    const auto known = known_offset();
+    if (known) RCLCPP_INFO(get_logger(), "starts with a gyro offset of %.5f %.5f %.5f rad/s", (*known)[0], (*known)[1], (*known)[2]);
+    starting_ = std::async(std::launch::async, [this, run, known, old = std::shared_ptr(std::move(estimator_))]() mutable {
       old.reset();
       return std::make_unique<buzz::VisualOdometry>(settings_, vocabulary_, [this, run](const buzz::OdometryEstimate& e) { on_estimate(run, e); },
-                                                    false, offset);
+                                                    false, known);
     });
+  }
+
+  // What the next estimator starts from: what the last ones have worked out in flight, or else what was measured at rest. Empty if there is neither.
+  std::optional<std::array<double, 3>> known_offset() {
+    const std::lock_guard lock(mutex_);
+    learned_offset_.restart();
+    return learned_offset_.value() ? learned_offset_.value() : gyro_offset_.value();
   }
 
   void take_started_estimator() {
@@ -192,6 +202,7 @@ class VisionNode : public rclcpp::Node {
     in.barely_matched = e.tracking == buzz::Tracking::kWeak;
     ++seen_[in.matched_enough ? 0 : in.barely_matched ? 1 : 2];
     const std::lock_guard lock(mutex_);
+    learned_offset_.add(in.time_s, e.gyro_offset, in.matched_enough);
     in.age_s = now_s_ - in.time_s;
     latency_ms_ = in.age_s * 1e3;
     const auto out = gate_.on_estimate(in, autopilot_, flow_);
@@ -243,7 +254,8 @@ class VisionNode : public rclcpp::Node {
   int use_every_{1};
   bool feed_{true};
   std::atomic_int run_{0};
-  buzz::GyroOffset gyro_offset_;
+  buzz::GyroOffset gyro_offset_;        // at rest, before the first start
+  buzz::LearnedOffset learned_offset_;  // by vision, in flight
   double first_imu_s_{-1.0};
   std::unique_ptr<buzz::VisualOdometry> estimator_;  // empty while a new one starts
   std::mutex mutex_;  // guards everything the estimator's thread shares with the ROS callbacks

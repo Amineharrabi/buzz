@@ -20,6 +20,7 @@ struct OdometryEstimate {
   std::array<double, 3> velocity{};
   std::array<double, 4> orientation{1.0, 0.0, 0.0, 0.0};  // w, x, y, z
   std::array<double, 3> body_rate{};
+  std::array<double, 3> gyro_offset{};  // rad/s, what it believes the gyro reads too much
   Tracking tracking{Tracking::kLost};
 };
 
@@ -35,7 +36,7 @@ class VisualOdometry {
 
   // The callback runs on the estimator's own thread. With wait_for_every_frame, input blocks until the
   // estimator has caught up, which is for replaying recordings, never for flying.
-  // A gyro offset measured at rest (rad/s) keeps the heading from slowly turning away.
+  // A known gyro offset (rad/s) keeps the heading from turning away. An estimator that starts in flight without one can go badly wrong (D80).
   VisualOdometry(const std::string& settings_file, const std::string& vocabulary_dir, Callback callback,
                  bool wait_for_every_frame = false, const std::optional<std::array<double, 3>>& gyro_offset = std::nullopt);
   ~VisualOdometry();
