@@ -253,9 +253,13 @@ PYBIND11_MODULE(buzz_fast, m) {
       .def(py::init([](std::uint32_t own_start) { return buzz::Outbox(own_start); }), py::arg("own_start"))
       .def("add_scan", [](buzz::Outbox& o, const py::bytes& packet) { o.add_scan(packet); }, py::arg("packet"))
       .def("set_status", [](buzz::Outbox& o, const py::bytes& packet) { o.set_status(packet); }, py::arg("packet"))
-      .def("on_have", [](buzz::Outbox& o, double t, std::uint32_t next, std::uint64_t beyond, std::uint32_t station, std::uint32_t drone) {
-        return o.on_have(t, {next, beyond, station, drone});
-      }, py::arg("time_s"), py::arg("next"), py::arg("beyond"), py::arg("station"), py::arg("drone"))
+      .def("on_have", [](buzz::Outbox& o, double t, std::uint32_t next, std::uint64_t beyond, std::uint32_t station, std::uint32_t drone, std::uint32_t picture) {
+        return o.on_have(t, {next, beyond, station, drone, picture});
+      }, py::arg("time_s"), py::arg("next"), py::arg("beyond"), py::arg("station"), py::arg("drone"), py::arg("picture") = 0)
+      .def("wants_picture", &buzz::Outbox::wants_picture, py::arg("time_s"))
+      .def("set_picture", [](buzz::Outbox& o, std::uint32_t number, const std::vector<py::bytes>& packets, double t) {
+        o.set_picture(number, {packets.begin(), packets.end()}, t);
+      }, py::arg("number"), py::arg("packets"), py::arg("time_s"))
       .def("next_packet", [](buzz::Outbox& o, double t) -> std::optional<py::bytes> {
         const std::string* packet = o.next_packet(t);
         return packet == nullptr ? std::nullopt : std::optional<py::bytes>(py::bytes(*packet));

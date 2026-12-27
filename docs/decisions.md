@@ -702,3 +702,58 @@ Both tiers use the same judge (`eval/dock_report.py`), and only the truth from t
 The 15 cm drone keeps 2.5 cm more distance and gets a dock of its size. It exists in the fast tier only: a second airframe in PX4 would have to be tuned first, and nobody plans to build it yet.
 
 The two tiers are never added up. Where they differ, the page shows it: in dust the full simulator explored 12% of three buildings, the fast tier 34% of all 24.
+
+## D73. Pictures travel last
+The phone shows what the drone's left camera sees, at half size, or its thermal camera. A picture is a JPEG of about 5 kB (thermal: 0.4 kB) in parts of 1100 bytes, so a lost packet costs one picture and not the radio.
+- **Status, then scans, then pictures.** A picture never makes the map or RECALL wait. The drone finds out how much room the radio has, and never uses more than 480 kbit/s, half of what a good one carries.
+- **Nothing is sent again.** By the time a lost part had arrived a second time, there would be a newer picture.
+- **Nobody looks, nothing is sent.** The page asks for one picture at a time and stops when it is hidden. Then the drone does not even compress one.
+
+A video codec would need less radio per picture, but loses everything up to the next key picture whenever a packet is missing. Behind walls that is most of the time.
+
+## D74. "Heat signature here"
+The drone only reports which pixels of a scan are more than 6 K warmer than most of the thermal picture. The station turns them into places, and into a marker once it has seen the same place from three spots at least 30 cm apart. A marker says where it is
+warm. It does not say what is there, and nothing in the software tries to find out.
+
+| Problem | Answer |
+|---|---|
+| Two of 31 markers were on a wall in front of the warm thing. One pixel of a scan covers 2 x 2 depths and keeps the nearest one, so heat seen through a hole counted as being on its edge | The drone leaves out warm pixels with depths more than 0.6 m apart, and the station wants a third of **all** warm pixels at one distance, also counting those without a depth. After that: 0 wrong of 29 |
+| Mirrors and glass show rooms that are not there | What lies behind a known wall is not believed |
+| Dust gives false echoes | Something solid has to be on the map within 30 cm of a marker |
+| Something warm that moves would leave a row of markers | Its marker stays where it was, and only follows once it has been at rest for 10 s |
+
+In all 24 buildings with their own light and dust the drone marked 29 of 79 warm things, in good light and clean air 37. It saw 52% and 65% of the floor there. The rest was in rooms that it did not get to, in dust, or below the thermal camera, which
+only sees 22 degrees down.
+
+## D75. What PEEK does
+The brief names the button but not what it does. It is now: through the next opening, 3 m at most, one look all the way round, and straight home. An opening is a place with walls close by on both sides that gets wider in front of it and behind it
+(`station/exploring/openings.py`). If there is none, the page says "found no opening" and the drone comes back.
+
+## D76. A web page with its own authority
+The page is TypeScript without a framework and comes from the station. The phone needs no app and no internet. What we had planned cannot work, though: no browser accepts a certificate from a QR code. So the station has a small authority of its own that
+can only vouch for private addresses, and the operator installs it once. The secret in the QR code then decides who may press buttons. See [phone.md](phone.md).
+
+## D77. Called back in the dock
+RECALL during takeoff made the drone turn round between the guides of the dock, and it brushed one of them. Now it accepts at once, and the page says so, but it flies the 0.8 m out of the dock first. That takes about 3 s. It holds for every reason to come home.
+
+The scripted phone found this by accident. No test had pressed two buttons that quickly.
+
+## D78. A press during takeoff
+SCOUT pressed while the drone climbed was confirmed only once it hovered and took its first goal: after 1.6 and 2.7 s in two test flights. Pressed right after LAUNCH it could even have said "no answer" after 6 s, although the drone did go scouting later.
+In the dock, SCOUT and PEEK have always been confirmed by the launch they lead to. Now the same holds during takeoff, unless the drone has already been called back.
+
+## D79. What the last test flights of M7 showed
+33 flights of the full simulator, on 27 December, while other programs used the PC for part of the time. All those that failed were flown again:
+
+| Round | Flown | Passed |
+|---|---|---|
+| All flights | 33 | 21. Four of the other 12 were void every time, because the computer was too busy |
+| The 12 again, after two corrections (D78, and a time limit of the runner that did not know a drone can come home without ever hovering) | 12 | 8 |
+| The 4 again, `dock-follow` without a second flight beside it | 4 | 2 |
+
+So 31 of 33 have passed at least once, and two have not. The older recordings of the same flights were judged again by the same rules, to see whether M7 had made anything worse. It had not, as far as so few flights can tell:
+
+- **`dock-link` and `dock-follow` fail by their map.** Before M7, 0 of 2 and 2 of 6 recordings pass. So this was open when M6 was finished, and should have been written down then. In both, vision drifts by 2 to 8% of the way instead of about 1%. The cause is not known yet.
+- **`scout-upstairs` leaned on a pane of glass** for 5 s, once in 5 flights through building 17. The drone does not notice yet that it is pushing against something it cannot see.
+- **`scout-blind` landed 0.71 m off**, once in 5 flights. With dead cameras its odometry was right to 2 cm for 45 s, but the map had been matched 0.7 m too far along a wall before (see D66).
+- **`dock-stand` found nothing to hold on to** with its cameras once, went home by itself and docked.

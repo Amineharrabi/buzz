@@ -90,6 +90,21 @@ class Smoke:
     extinction: float
 
 
+@dataclass(frozen=True)
+class Heat:
+    """A box that is warmer than the room around it. What it is stays in here: drone and station only ever learn where it is warm."""
+
+    kind: str
+    centre: Vec3
+    size: Vec3
+    kelvin: float  # above the surroundings
+    level: int = 0
+
+    def __post_init__(self) -> None:
+        for name in ("centre", "size"):
+            object.__setattr__(self, name, tuple(q(v) for v in getattr(self, name)))
+
+
 @dataclass
 class Scene:
     """Everything there is to know about one generated building."""
@@ -107,6 +122,7 @@ class Scene:
     solids: list[Solid] = field(default_factory=list)
     smoke: list[Smoke] = field(default_factory=list)
     counts: dict[str, int] = field(default_factory=dict)  # hazards actually placed
+    heat: list[Heat] = field(default_factory=list)  # whatever of it stands in a room is also one of the solids
 
     def ground(self) -> Solid:
         """The terrain around the building. Not part of solids, because every scene has it."""

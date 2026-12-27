@@ -7,3 +7,4 @@ float32 drift_m            # how far the position may have drifted since the pre
 float64[3] own_map         # the same position on the drone's own map, which it corrects with what it sees
 uint8[] depth
 uint16 width               # of the depth picture
+uint8[] warm               # which of its pixels are warmer than what is around them. Empty as a rule

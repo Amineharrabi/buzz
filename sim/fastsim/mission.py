@@ -22,18 +22,21 @@ from sim.link.channel import ChannelConfig
 from sim.person.chest import pack
 from sim.sensors.battery import Battery
 from sim.sensors.corruption import DepthModel, corrupt_ranges
-from sim.worldgen.scene import Scene, rotation
+from sim.sensors.thermal import ThermalCamera, one_surface, to_runs
 from sim.worldgen.rubble import RubbleFinder
+from sim.worldgen.scene import Scene, Solid, rotation
 from station.commander import Commander, Kind, Request
 from station.exploring.scout import Scout, ScoutConfig
 from station.link import to_scan
 from station.mapping.mapper import Mapper, MapperConfig
-from station.mapping.scan import Camera, pixel_rays
+from station.mapping.scan import Camera, Scan, pixel_rays
+from station.watching.watcher import Watcher
 
 STEP_S = 0.05
 SEE_EVERY = 3              # steps
 STATION_EVERY = 2
 STATUS_S = 0.5
+REFRESH_S = 0.5            # of the floor plans
 BATTERY_S = 0.5
 TOUCH_APART_S = 2.0        # contacts closer together count as one
 LIMIT_S = 600.0            # more than the battery can last
@@ -142,6 +145,9 @@ class Mission:
         pixels = pixel_rays(self.camera)
         self.length = np.linalg.norm(pixels, axis=1)
         self.rays = pixels / self.length[:, None]
+        self.thermal, self.watcher = ThermalCamera(scene), Watcher(self.commander)
+        small = pixel_rays(self.commander.mapper.camera)
+        self.scan_rays = small / np.linalg.norm(small, axis=1)[:, None]
         self.air = Airwaves.around(scene, np.random.default_rng([scene.seed, plan.noise_seed, 1]),
                                    ChannelConfig(plan.kbit * 1000, plan.delay_s, loss=plan.loss), everywhere=not plan.radio)
         self.request_id, self.accepted = 0, False
@@ -149,7 +155,7 @@ class Mission:
         self.recalled_s: float | None = None
         self.trail: list[np.ndarray] = []
         self.rubble = RubbleFinder(scene) if plan.fault == "blocked" else None
-        self.touched_s = -math.inf
+        self.touched_s = self.drawn_s = -math.inf
         self.now = 0.0
         self.out = Outcome(scene.seed, plan)
         self.think_s = 0.0
@@ -255,6 +261,7 @@ class Mission:
         eye, look, model = d.position + turn @ np.array(self.camera.mount), self.rays @ turn.T, DepthModel()
         true = self._ranges(eye, look, model.max_range, model.glass_angle)
         depth = corrupt_ranges(self.scene, eye, look, true, model, self.rng) / self.length
+        self._seen(depth.astype(np.float32).reshape(HEIGHT, WIDTH))
         flying = self.pilot.flying and self.pilot.phase not in ("arming", "done")
         scan = self.pilot.see(now, depth.astype(np.float32).reshape(HEIGHT, WIDTH), tuple(d.believed), d.believed_yaw, flying, d.trust)
         if scan:
@@ -263,14 +270,28 @@ class Mission:
             message.position.x, message.position.y, message.position.z = d.believed.tolist()
             message.attitude.w, message.attitude.z = math.cos(half), math.sin(half)
             message.own_map.x, message.own_map.y, message.own_map.z = scan[3]
+            warm = self.thermal.warm_pixels(d.position, turn, self.scan_rays).reshape(HEIGHT // 2, WIDTH // 2)
+            message.warm = to_runs(np.where(one_surface(depth.reshape(HEIGHT, WIDTH)), warm, 0.0))
             self.air.take(message)
+
+    def _seen(self, depth: np.ndarray) -> None:
+        """For whoever wants to show the picture to somebody."""
+
+    def _took(self, scan: Scan) -> None:
+        """The scan has just gone on the map. The rest is as in station/serve.py."""
+        self.watcher.take(scan)
+        if self.now - self.drawn_s >= REFRESH_S:
+            self.drawn_s = self.now
+            self.commander.mapper.refresh()
 
     def _radio(self, now: float) -> None:
         if self.recalled_s is not None and self.out.obeyed_s < 0 and self.pilot.home_cause != "none":
             self.out.obeyed_s = round(now - self.recalled_s, 2)
         self._tell(now)
         for scan in self.air.exchange(now, self.drone.position, self._hear):
-            self.commander.take(to_scan(scan, self.commander.mapper.camera))
+            taken = to_scan(scan, self.commander.mapper.camera)
+            self.commander.take(taken)
+            self._took(taken)
 
     def _tell(self, now: float) -> None:
         """The drone's status, at once if something changed, as in link_node.cpp."""
@@ -280,7 +301,8 @@ class Mission:
             return
         self.told, self.told_s = news, now
         status = link_pb2.Status(time_s=now, phase=p.phase, goal_result=p.goal_result, home_cause=p.home_cause, request_id=self.request_id,
-                                 accepted=self.accepted, seconds_left=p.seconds_left, way_home_m=p.way_home_m, next_step=p.next_step, yaw=self.drone.believed_yaw)
+                                 accepted=self.accepted, seconds_left=p.seconds_left, way_home_m=p.way_home_m, next_step=p.next_step, yaw=self.drone.believed_yaw,
+                                 charge=self.battery.charge, reason=p.reason, dock_phase=p.dock_phase)
         status.position.x, status.position.y, status.position.z = b.tolist()
         self.air.tell(status)
 
@@ -293,12 +315,13 @@ class Mission:
             self.out.recall_s = round(self.now - self.recalled_s, 2)
         self._carry_out(request)
 
-    def _station(self, now: float) -> None:
+    def _station(self, now: float) -> Request | None:
         started = time.perf_counter()
         request = self.commander.step(now, self.air.end.status(now))
         self.think_s = max(self.think_s, time.perf_counter() - started)
         if request:
             self.air.end.ask(request)
+        return request
 
     def _carry_out(self, request: Request) -> None:
         p, kind = self.pilot, request.kind
@@ -361,6 +384,7 @@ class Mission:
         if found is None:
             return False
         self.boxes.add(tuple(found.centre), tuple(found.size / 2))
+        self.thermal.put_in_the_way(Solid("rubble", "box", tuple(found.centre), tuple(found.size), "concrete"))
         self.out.notes.append(f"rubble at {found.centre.round(1).tolist()}")
         return True
 

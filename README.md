@@ -20,6 +20,8 @@ Buzz scouts, sees and finds its way, and nothing else. It carries no payload and
 - **Explores and draws a floor plan per storey**, and turns back while there is enough battery left to get home.
 - **Comes home alone** when the radio fails, vision fails, the battery runs low, the way back is blocked, or the operator calls it.
 - **Finds an operator who has walked on**, waits until they stand still, and lands on their chest: within 2 cm in 15 of 16 trials.
+- **Is flown from a phone**, with a live map, pictures from its camera and four big buttons.
+- **Marks what is warm** and where a group has room to stand. It does not know what the warm thing is.
 
 ![What the drone sees while it docks](docs/pictures/docking.png)
 
@@ -30,16 +32,32 @@ vision something to hold on to.*
 
 *Another recorded flight. It started outside (blue). Meanwhile the operator walked into the building, and the drone landed on their chest in the back room (red).*
 
+## The phone page
+
+| | | |
+|---|---|---|
+| ![Exploring](docs/pictures/phone-exploring.jpg) | ![The station lost the drone](docs/pictures/phone-drone-lost.jpg) | ![The phone lost the station](docs/pictures/phone-station-lost.jpg) |
+| Exploring, with a warm thing found | The station has lost the drone | The phone has lost the station |
+
+*Missions of the fast simulation at the size of a phone, 390 x 844. It has no renderer, so the picture shows how far away everything is.*
+
+LAUNCH takes off and waits, SCOUT explores, PEEK takes one look behind the next opening, and RECALL brings the drone back. RECALL always works, also when a link is down. Try it in the browser with `python buzz.py phone`,
+or on a real phone: [phone.md](docs/phone.md).
+
 How well all this works, with numbers for darkness, dust, a failing radio and a walking operator: **[results](docs/results.md)**.
 
 ## What does not work yet
 
+- **Two of the 33 test flights fail**, `dock-follow` and `dock-link`: the operator walks away through the building while the drone explores, and the drone's map ends up shifted or bent. 54 to 88% of the
+  walls were within 15 cm in the last flights, and 90% are asked for. In `dock-follow` the drone still docked, in `dock-link` it landed 1.3 to 1.7 m from the operator.
+- **Glass.** The depth camera does not see it. In one of 5 flights through building 17, in clean air, the drone leaned on a pane for 5 s and then brushed a wall.
 - **Thick dust.** The drone explores little in it, and once touched a pane of glass.
 - **It may touch the operator.** If they step forward while the drone hovers right above the dock, its guards touch the board on their chest. The blade tips are fast enough to cut (see
   [docking numbers](docs/docking_numbers.md)). Nobody should try this on a person before it has worked on a dummy many times.
 - **Exploring ends where the radio does**, because the station chooses the goals.
-- **The radio link is not encrypted.** [security.md](docs/security.md) is a design.
-- **The phone page** (map, video, four big buttons) is not part of this repository yet.
+- **The radio link to the drone is not encrypted.** [security.md](docs/security.md) is a design. The link between phone and station is.
+- **The phone page has not been on a real phone yet**, only in a browser window of that size. The phone has to be told once to trust the station.
+- **Warm things are often missed**: 37 of 79 were marked in good light, because the drone does not get into every room and the thermal camera does not see the floor close by.
 
 ## Requirements
 
@@ -64,14 +82,16 @@ python buzz.py go --world 7  # fly to a goal in building 7 and back, on the dron
 python buzz.py scout --world 8 # explore building 8 until the drone has to come home (5 to 8 minutes)
                              # add --recall-after 40 to call it back early
                              # add --operator follow to start from the chest of somebody who walks about, and dock there again
+python buzz.py phone         # fly a mission by hand from the phone page. It prints the address to open
+                             # add --full for the full simulator, --address <of this computer> for a real phone
 python buzz.py test unit     # unit tests
 python buzz.py test fast     # 168 whole missions without the simulator: 24 buildings, 7 kinds of trouble (about 15 minutes)
                              # add --world 3 --fault blocked to fly only one
                              # add --radio-kbit 100 --radio-delay-ms 300 --radio-loss 0.3 for a bad radio. scout knows these too
                              # add --operator stand follow tour leave for missions that end in the dock
 python buzz.py test maps     # map all 24 buildings without the simulator, with 1% drift (about 2 minutes, the first time 6)
-python buzz.py test sim      # 30 simulated flights, two at a time except for those that measure CPU (40 to 60 minutes, on a quiet computer)
-                             # add hover, fail, go, up, scout or dock to fly only one group, or --flight go-04 for a single one
+python buzz.py test sim      # 33 simulated flights, two at a time except for those that measure CPU (40 to 60 minutes, on a quiet computer)
+                             # add hover, fail, go, up, scout, dock or phone to fly only one group, or --flight go-04 for a single one
                              # add --pace 0.5 to simulate at half speed on a busy computer. go and scout know this too
                              # test sim dock --repeat 20 works out how often it docks on somebody who stands
 python buzz.py eval          # fly 240 missions under five conditions with two sizes of drone, and write docs/results.md (about 25 minutes)
@@ -137,13 +157,14 @@ docker run --rm --gpus all --device /dev/dxg -v /usr/lib/wsl:/usr/lib/wsl:ro -e 
 | Folder | What it holds |
 |---|---|
 | `onboard/` | Runs on the drone. `buzz_core` holds the decisions in plain C++, `buzz_vio` wraps OKVIS2-X, `buzz_onboard` connects both to ROS 2 |
-| `station/` | Runs on the operator's computer: mapping, exploration, and where the operator is. Needs no ROS |
+| `station/` | Runs on the operator's computer: mapping, exploration, where the operator is, warm things, and the server for the phone. Needs no ROS |
+| `ui/` | The phone page, in TypeScript |
 | `interfaces/` | Messages between the layers |
 | `sim/` | Building generator, sensor faults, battery, drone model, truth recorder, benchmark, the radio in `link/`, the walking operator with the dock in `person/`, and the fast tier in `fastsim/` |
 | `eval/` | Judges flights using simulator truth |
 | `runner/` | Starts and watches test flights |
 | `config/` | Airframe specs, and the visual odometry settings generated from them |
-| `docs/` | [Decisions](docs/decisions.md), [airframe](docs/airframe.md), [worlds](docs/worlds.md), [interfaces](docs/interfaces.md), [security](docs/security.md), [budgets](docs/budgets.md), [machine](docs/machine.md), [walking operator and dock](docs/moving_operator.md), [results](docs/results.md) |
+| `docs/` | [Decisions](docs/decisions.md), [airframe](docs/airframe.md), [worlds](docs/worlds.md), [interfaces](docs/interfaces.md), [security](docs/security.md), [budgets](docs/budgets.md), [machine](docs/machine.md), [walking operator and dock](docs/moving_operator.md), [phone page](docs/phone.md), [results](docs/results.md) |
 
 ## Built on
 

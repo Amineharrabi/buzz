@@ -153,7 +153,7 @@ class Together(Mission):
 
     # Both ends of the radio.
 
-    def _station(self, now: float) -> None:
+    def _station(self, now: float) -> Request | None:
         mapper, status = self.commander.mapper, self.air.end.status(now)
         if status is not None:
             self.companion.hear_drone(status, mapper)
@@ -162,7 +162,7 @@ class Together(Mission):
         end = self.air.end
         end.urgent_operator = status is not None and status.phase in MEETING
         end.operator = self.companion.for_drone(mapper, status.next_step if status else 0)
-        super()._station(now)
+        return super()._station(now)
 
     def _hear(self, request: Request | None, operator: Any = None) -> None:
         if operator is not None:

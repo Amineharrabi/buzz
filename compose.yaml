@@ -81,9 +81,11 @@ services:
     image: buzz/station
     build: {context: ., dockerfile: docker/station/Dockerfile, target: station}
     command: -m station.serve --drone relay:5600 --save /run_out ${BUZZ_STATION_ARGS:-}
+    ports: ["${BUZZ_PHONE_AT:-127.0.0.1:0}:8443"]   # the phone page, if there is one. By default only this computer reaches it, at any free port
     environment: {OPENBLAS_NUM_THREADS: "1", BUZZ_PACE: "${BUZZ_PACE:-1}"}
     volumes:
       - .:/buzz:ro
+      - ./build/identity:/identity   # the station's certificate and the phone's secret
       - ${BUZZ_RUN_HOST_DIR:-./eval/runs/last}:/run_out
     init: true
     cpus: 4.0

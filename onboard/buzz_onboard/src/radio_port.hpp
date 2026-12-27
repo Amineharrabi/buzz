@@ -62,6 +62,15 @@ class RadioPort {
     const std::lock_guard lock(mutex_);
     outbox_.add_scan(make(outbox_.next_number()));
   }
+  // Whether the station would get a new picture at once, and how much room there is for pictures, in bytes per second.
+  std::optional<double> room_for_picture() {
+    const std::lock_guard lock(mutex_);
+    return outbox_.wants_picture(now()) ? std::optional<double>(outbox_.picture_rate()) : std::nullopt;
+  }
+  void set_picture(std::uint32_t number, std::vector<std::string> packets) {
+    const std::lock_guard lock(mutex_);
+    outbox_.set_picture(number, std::move(packets), now());
+  }
   void set_status(std::string packet) {
     const std::lock_guard lock(mutex_);
     outbox_.set_status(std::move(packet));

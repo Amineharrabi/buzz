@@ -11,6 +11,8 @@ import numpy as np
 from sim.worldgen.scene import Scene, Solid, rotation
 
 CHUNK = 4096  # rays handled at once, to keep memory small
+WORLD_M = 1e3  # further than anything in a scene
+SLACK_M = 1e-6  # so that rounding never loses a solid that a ray just touches
 
 
 @dataclass(frozen=True)
@@ -29,19 +31,28 @@ class SolidRays:
         self.half = np.array([s.size for s in solids]) / 2
         self.axes = np.array([rotation(s.rpy) for s in solids])  # columns are the solid's own axes
         self.radius = np.linalg.norm(self.half, axis=1)
+        self.extent = np.einsum("nij,nj->ni", np.abs(self.axes), self.half)  # half the upright box around each solid
 
     def cast(self, origin: np.ndarray, directions: np.ndarray, max_range: float, skip: tuple[str, ...] = ()) -> Hits:
         """First surface along each unit direction (n, 3). Materials in skip are looked through."""
-        close = np.linalg.norm(self.centre - origin, axis=1) - self.radius <= max_range
-        chosen = np.flatnonzero(close & ~np.isin(self.materials, skip))
         n = len(directions)
         distance, solid, normal = np.full(n, np.inf), np.full(n, -1), np.zeros((n, 3))
+        if not n:
+            return Hits(distance, solid, normal)
+        close = np.linalg.norm(self.centre - origin, axis=1) - self.radius <= max_range
+        chosen = np.flatnonzero(close & self._in_the_way(origin, directions, max_range) & ~np.isin(self.materials, skip))
         if not chosen.size:
             return Hits(distance, solid, normal)
         for start in range(0, n, CHUNK):
             part = slice(start, min(n, start + CHUNK))
             distance[part], solid[part], normal[part] = self._cast_some(origin, directions[part], chosen, max_range)
         return Hits(distance, solid, normal)
+
+    def _in_the_way(self, origin: np.ndarray, directions: np.ndarray, max_range: float) -> np.ndarray:
+        """Solids inside the upright box around all the rays. The others cannot be hit, and few rays in one direction leave out most of them."""
+        ends = origin + directions * min(max_range, WORLD_M)
+        low, high = np.minimum(origin, ends.min(axis=0)) - SLACK_M, np.maximum(origin, ends.max(axis=0)) + SLACK_M
+        return np.all((self.centre - self.extent <= high) & (self.centre + self.extent >= low), axis=1)
 
     def _cast_some(self, origin: np.ndarray, directions: np.ndarray, chosen: np.ndarray, max_range: float) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
         axes, half = self.axes[chosen], self.half[chosen]
@@ -55,7 +66,7 @@ class SolidRays:
         best = t.argmin(axis=0)
         rays = np.arange(len(directions))
         found = t[best, rays]
-        hit = found <= max_range
+        hit = np.isfinite(found) & (found <= max_range)  # with an endless range, too, a miss is not a hit
         face = enter[best, rays].argmax(axis=1)
         normal = axes[best, :, face] * -np.sign(along[best, rays, face])[:, None]
         return np.where(hit, found, np.inf), np.where(hit, chosen[best], -1), np.where(hit[:, None], normal, 0.0)

@@ -6,7 +6,7 @@
 | onboard | onboard | ROS 2, domain 10 | `interfaces/buzz_msgs` |
 | onboard | station, and back | UDP, in tests through the simulated radio | `interfaces/link.proto` |
 | chest sensors | station | UDP by wire, port 5700 | `interfaces/chest.proto`: the operator's own tracker, radio range to the drone, a depth picture every second |
-| station | phone | WebSocket (M7, not merged yet) | floor plans: `Layout.changes_since` in `station/mapping/layout.py` |
+| station | phone | HTTPS and two WebSockets, port 8443 | [phone.md](phone.md), types in `ui/src/messages.ts` |
 | station | evaluator | `map.npz`, `station.jsonl`, `requests.jsonl` in `eval/runs/` | `station/mapping/layout.py`, `station/serve.py` |
 | simulator | evaluator | files in `eval/runs/` | `sim/truth/recorder.py`, `sim/link/relay.py` |
 | world generator | sensor models, evaluator | `sim/worlds/*/meta.json`, schema version 1 | `sim/worldgen/metadata.py` |
@@ -19,6 +19,7 @@ Units are metres, seconds and radians. Positions are ENU. Simulator truth never 
 |---|---|---|---|
 | `/drone/stereo/left`, `/right` | cameras | vision | 640x400 grey, 10 Hz |
 | `/drone/imu` | motion sensor | vision | 250 Hz |
+| `/drone/thermal` | thermal camera | pilot, link | 80x60, hundredths of a degree Celsius, about 9 Hz |
 | `/drone/tof` | depth camera | pilot | 112x86 metres, 15 Hz, NaN where nothing came back |
 | `/fmu/in/vehicle_visual_odometry` | vision | PX4 | position, only while vision can be trusted |
 | `/fmu/in/sensor_optical_flow`, `/fmu/in/distance_sensor` | flow and range sensor | PX4, vision | 50 Hz |
@@ -26,7 +27,7 @@ Units are metres, seconds and radians. Positions are ENU. Simulator truth never 
 | `/onboard/request` | link | pilot | `PilotRequest`: launch, go to, go home, land, resume, heartbeat |
 | `/drone/battery` | battery gauge | pilot | voltage, current and charge, 10 Hz |
 | `/onboard/flight_status` | pilot | link | `FlightStatus` |
-| `/onboard/scan` | pilot | link | `Scan`: a small depth picture with its pose, every 30 cm or 15 degrees |
+| `/onboard/scan` | pilot | link | `Scan`: a small depth picture with its pose, every 30 cm or 15 degrees, and which of its pixels are warmer than their surroundings |
 | `/drone/lamp` | pilot | lamp | 0 to 1 |
 | `/onboard/operator` | link | pilot | `Operator`: where the operator's empty dock is, how sure that is, whether they stand, and places they walked through |
 | `/onboard/marker` | marker | pilot, vision | `Marker`: one marker on the operator's chest, in the drone's body frame. Only while the drone follows or docks |
@@ -47,7 +48,11 @@ so packets may get lost or overtake each other, and after a gap everything goes 
 2. Then every `Scan` that the station has not confirmed, the oldest first. The drone keeps all scans of the flight, about 1 MB. It sends more at a
    time while they arrive quickly, and fewer as soon as they queue up in the radio or get lost (`buzz/outbox.hpp`). How long it waits for a confirmation follows from the
    round trips it has measured. While it hears no station it only sends its status.
+   A scan also names its warm pixels, as runs of 4 bytes. The station makes markers from them (`station/watching/heat.py`), the drone does nothing with them.
 3. After landing it keeps offering what is missing, for up to 2 minutes (`goodbye_s`). It may have come down behind a wall or during a dropout.
+
+4. A `Picture` for the phone comes last, and only while somebody looks (`ToDrone.show`): the left camera at half size, or the thermal camera, as a JPEG in parts of 1100 bytes. The next one goes out when the station has
+   the last one (`have.picture`), 5 per second at most. Nothing of a picture is ever sent again. The drone finds out how much room the radio has, and never uses more than 480 kbit/s.
 
 **From the station** (`ToDrone`), at least every 0.5 s (`station/radio.py`):
 

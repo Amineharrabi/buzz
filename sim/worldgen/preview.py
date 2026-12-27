@@ -14,6 +14,7 @@ COLOURS: dict[str, tuple[int, int, int]] = {
     "wall": (45, 48, 56), "door": (150, 95, 45), "glass": (0, 160, 215), "mirror": (190, 40, 190),
     "street": (150, 150, 145), "rubble": (140, 125, 100), "stair": (110, 110, 200), "wire": (220, 40, 40), "rebar": (220, 90, 30),
 }
+WARM = (240, 205, 0)
 FLOOR, REACHED, HOLE, PAPER = (222, 222, 222), (206, 236, 206), (250, 214, 150), (255, 255, 255)
 
 
@@ -53,6 +54,8 @@ def level_image(scene: Scene, reach: Reach, level: int) -> np.ndarray:
     for solid in (s for s in scene.solids if s.level == level and s.kind in COLOURS):
         thin = solid.kind in ("wire", "rebar", "glass", "mirror")
         _paint(image, solid, base, COLOURS[solid.kind], 0.035 if thin else 0.0)
+    for warm in (h for h in scene.heat if h.level == level):
+        _paint(image, Solid(warm.kind, "box", warm.centre, warm.size, "wall", level=level), base, WARM, 0.035)
     if level == 0:
         sx, sy = int((scene.start[0] + MARGIN_M) / PIXEL_M), 0
         image[sy:sy + 8, max(0, sx - 6):sx + 7] = (20, 160, 60)

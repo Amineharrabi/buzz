@@ -43,6 +43,7 @@ from sim.sensors.corruption import CameraModel, DepthModel, apply_panes, corrupt
 from sim.sensors.lamp import light_fields
 from sim.sensors.small import FlowModel, RangeModel, floor_light, measure_flow, measure_range
 from sim.sensors.raycast import SceneRays, camera_rays
+from sim.sensors.thermal import ThermalCamera, to_counts
 from sim.worldgen.metadata import load_scene
 from sim.worldgen.scene import Scene, Solid
 
@@ -157,6 +158,8 @@ class Faults:
         tan = np.tan(c.stereo_hfov_rad / 2)
         rays = np.stack([np.ones(u.shape), -u * tan, -v * tan * c.stereo_height_px / c.stereo_width_px], axis=-1).reshape(-1, 3)
         self.haze_rays = rays / np.linalg.norm(rays, axis=1, keepdims=True)
+        self.thermal_camera = ThermalCamera(scene or Scene(0, 1, 1, 1, 3, (0, 0, 0), 0, 0, 0), self.rays)
+        self.thermal_rng = np.random.default_rng([seed, 1])  # dice of its own, so the errors of the other sensors stay as they were
 
     def stereo(self, left: np.ndarray, right: np.ndarray, position: np.ndarray, turn: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
         """Both images share one gain, as synchronised cameras do."""
@@ -183,6 +186,10 @@ class Faults:
             scene = Scene(0, 1, 1, 1, 3, (0, 0, 0), 0, 0, 0)
         measured = corrupt_ranges(scene, origin, directions, ranges, self.depth_model, self.rng)
         return (measured * self.tof_rays[:, 0]).reshape(rows, cols).astype(np.float32)
+
+    def thermal(self, position: np.ndarray, turn: np.ndarray) -> np.ndarray:
+        """Hundredths of a kelvin above 0 degrees Celsius. Gazebo has no part in this picture."""
+        return to_counts(self.thermal_camera.picture(position, turn, self.thermal_rng))
 
 
 class Recorder:
@@ -257,6 +264,7 @@ class Gateway:
         self.left_out = self.node.create_publisher(Image, "/drone/stereo/left", best_effort)
         self.right_out = self.node.create_publisher(Image, "/drone/stereo/right", best_effort)
         self.tof_out = self.node.create_publisher(Image, "/drone/tof", best_effort)
+        self.thermal_out = self.node.create_publisher(Image, "/drone/thermal", best_effort)
         self.flow_out = self.node.create_publisher(SensorOpticalFlow, "/fmu/in/sensor_optical_flow", best_effort)
         self.range_out = self.node.create_publisher(DistanceSensor, "/fmu/in/distance_sensor", best_effort)
         self.battery_out = self.node.create_publisher(BatteryState, "/drone/battery", best_effort)
@@ -268,6 +276,7 @@ class Gateway:
         self.rendered_late: deque[float] = deque(maxlen=100)
         self.sent_late: deque[float] = deque(maxlen=100)
         self.stereo_worker, self.tof_worker = Worker(self.publish_pair, 3), Worker(self.publish_tof, 2)
+        self.thermal_worker, self.next_thermal_ns = Worker(self.publish_thermal, 2), 0
         self.gz = GzNode()
         base = f"/world/{args.world}/model/{args.model}/link/base_link/sensor"
         subscriptions: list[tuple[Any, str, Callable[[Any], None]]] = [
@@ -303,6 +312,9 @@ class Gateway:
         self.truth.add(ns, position, turn, velocity, rate)
         if self.start is None:
             self.start = position
+        if ns >= self.next_thermal_ns:
+            self.next_thermal_ns = ns + int(1e9 / self.faults.thermal_camera.model.hz)
+            self.thermal_worker.put((ns, position, turn))
         if ns >= self.next_flow_ns:
             self.next_flow_ns = ns + int(FLOW_PERIOD_S * 1e9)
             self.publish_flow(ns, position, turn, velocity, rate)
@@ -324,6 +336,8 @@ class Gateway:
         done, reply = self.gz.request(f"/world/{self.world}/create", request, EntityFactory, GzBoolean, 5000)
         line = {"time_s": self.newest_ns * 1e-9, "kind": "blocked", "seconds": 1e9, "centre": rubble.centre.tolist(), "size": rubble.size.tolist(),
                 "done": bool(done and reply.data)}
+        if line["done"]:
+            self.faults.thermal_camera.put_in_the_way(Solid("rubble", "box", tuple(rubble.centre), tuple(rubble.size), "concrete"))
         print(json.dumps(line))
         if self.fault_log:
             self.fault_log.write_text(json.dumps(line) + "\n", encoding="utf-8")
@@ -434,6 +448,10 @@ class Gateway:
         depth = np.frombuffer(msg.data, dtype=np.float32).reshape(msg.height, msg.width)
         self.tof_out.publish(self.image(stamp_ns(msg.header), self.faults.tof(depth, *self.truth.pose(stamp_ns(msg.header))), "32FC1", "tof"))
 
+    def publish_thermal(self, taken: tuple[int, np.ndarray, np.ndarray]) -> None:
+        ns, position, turn = taken
+        self.thermal_out.publish(self.image(ns, self.faults.thermal(position, turn), "mono16", "thermal"))
+
     @staticmethod
     def image(ns: int, pixels: np.ndarray, encoding: str, frame: str) -> Image:
         out = Image()
@@ -451,7 +469,8 @@ class Gateway:
         return {"rendered_late_ms": middle(self.rendered_late), "sent_late_ms": middle(self.sent_late),
                 "stereo_ms": self.stereo_worker.mean_ms(), "tof_ms": self.tof_worker.mean_ms(), "cpu_s": round(time.process_time(), 1),
                 "stereo": self.stereo_worker.done, "stereo_dropped": self.stereo_worker.dropped,
-                "tof": self.tof_worker.done, "tof_dropped": self.tof_worker.dropped}
+                "tof": self.tof_worker.done, "tof_dropped": self.tof_worker.dropped,
+                "thermal_ms": self.thermal_worker.mean_ms(), "thermal": self.thermal_worker.done, "thermal_dropped": self.thermal_worker.dropped}
 
 
 def main() -> None:

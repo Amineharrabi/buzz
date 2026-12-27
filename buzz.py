@@ -14,6 +14,7 @@
   python buzz.py test fast        168 whole missions with a simplified drone, without the simulator
   python buzz.py test sim         simulated flight tests
   python buzz.py test sim dock --repeat 20   how often the drone ends in the dock of somebody who stands
+  python buzz.py phone            fly a mission by hand from the phone page
   python buzz.py bench            camera rendering speed, CPU and GPU
   python buzz.py ci               what the pre-commit hook runs
 """
@@ -23,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import secrets
 import subprocess
 import sys
 import time
@@ -35,6 +37,7 @@ from runner.host import GPU_ARGS, ROOT, RUNS, WORLDS, child_env, compose, genera
 
 FAULTS = ["none", "recall", "link", "dropout", "battery", "vision", "blocked"]  # of eval/missions.py
 OPERATORS = ["stand", "follow", "tour", "leave"]  # of sim/person/walk.py
+IDENTITY = ROOT / "build" / "identity"  # of the station: its certificate and the phone's secret. Git leaves it out
 AT_ONCE = 2  # test flights side by side at full speed. A third one makes vision late on a 16-thread PC, which looks like lost tracking
 
 
@@ -222,6 +225,23 @@ def sim(fly_mission: bool, cameras: bool, world: int | None) -> int:
         subprocess.run(compose("buzz", "down", "-t", "2", gpu=gpu), cwd=ROOT, env=env)
 
 
+def phone(world: int, operator: str, address: str, full: bool, pace: float) -> int:
+    """Fly a mission by hand, from the phone page. Without an address only this computer can open it."""
+    at = f"{address or '127.0.0.1'}:8443"
+    IDENTITY.mkdir(parents=True, exist_ok=True)
+    if full or address:
+        print(f"Open https://{at} once the simulator runs, or scan the QR code in {IDENTITY / 'phone.svg'}. First let the phone trust {IDENTITY / 'root.crt'}, see docs/phone.md", flush=True)
+    if full:
+        return fly_all([Flight(f"phone-{world:02d}", cameras=True, world=world, scout=True, operator=operator, phone_at=at, pace=pace)], 1, may_refuse=True)
+    key = ["--address", address, "--identity", "/identity"] if address else ["--key", secrets.token_urlsafe(8)]
+    command = ["docker", "run", "--rm", *(["-it"] if sys.stdin.isatty() else []), "-p", f"{at}:8443", "-v", f"{ROOT}:/buzz:ro", "-v", f"{IDENTITY}:/identity", "buzz/fast",
+               "-m", "sim.fastsim.live", "--world", str(world), "--operator", operator, *key]
+    try:
+        return subprocess.run(command, cwd=ROOT, env=child_env()).returncode
+    except KeyboardInterrupt:
+        return 0
+
+
 def _radio(args: argparse.Namespace) -> Radio:
     return Radio(args.radio_kbit, args.radio_delay_ms, args.radio_loss)
 
@@ -269,6 +289,12 @@ def main() -> int:
     eval_args.add_argument("--full", action="store_true", help="also fly 15 flights of the full simulator first (about 45 minutes)")
     for flights in (test_args, go_args, scout_args, eval_args):
         flights.add_argument("--pace", type=float, default=1.0, help="simulated seconds per second. 0.5 leaves every program twice the time, for a busy computer")
+    phone_args = commands.add_parser("phone")
+    phone_args.add_argument("--world", type=int, metavar="SEED", default=0)
+    phone_args.add_argument("--operator", default="stand", choices=OPERATORS, help="what the operator does. The drone starts from their chest")
+    phone_args.add_argument("--address", default="", help="of this computer on the Wi-Fi, to open the page on a real phone")
+    phone_args.add_argument("--full", action="store_true", help="in the full simulator, with pictures from its cameras")
+    phone_args.add_argument("--pace", type=float, default=1.0, help="for --full: simulated seconds per second")
     bench_args = commands.add_parser("bench")
     bench_args.add_argument("modes", nargs="*", default=["cpu", "gpu-egl"], help="cpu, gpu-egl, gpu-glx or probe")
     bench_args.add_argument("--seconds", type=float, default=10.0)
@@ -292,6 +318,8 @@ def main() -> int:
         return go(args.world, args.level, args.record, args.truth, args.at_once, args.pace)
     if args.command == "scout":
         return scout(args.world, args.recall_after, args.at_once, _radio(args), args.operator, args.pace)
+    if args.command == "phone":
+        return phone(args.world, args.operator, args.address, args.full, args.pace)
     if args.command == "eval":
         return evaluate(args.full, args.pace)
     if args.command == "bench":

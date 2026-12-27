@@ -1,0 +1,12 @@
+{
+  "name": "buzz-phone",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "tsc && cp index.html style.css icon.svg dist/",
+    "test": "node --test"
+  },
+  "devDependencies": {
+    "typescript": "5.9.3"
+  }
+}

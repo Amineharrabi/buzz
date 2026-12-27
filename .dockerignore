@@ -6,3 +6,6 @@
 !config
 !station
 !sim/fastsim/pilot.cpp
+!ui
+ui/node_modules
+ui/dist

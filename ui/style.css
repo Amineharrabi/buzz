@@ -1,0 +1,98 @@
+/* Made for one gloved thumb, in the dark or in the sun: few colours, high contrast, nothing small to hit. */
+:root {
+  --ground: #0e1214; --raised: #1b2226; --edge: #38444b; --ink: #eef2f4; --dim: #a9b6bd;
+  --drone: #46c8ff; --recall: #ffb21a; --good: #8ee59a; --bad: #ff8d80; --alarm: #c42b1c;
+  --gap: 8px; --tap: 76px;
+  color-scheme: dark;
+}
+
+* { box-sizing: border-box; margin: 0; }
+[hidden] { display: none !important; }
+
+html, body { height: 100%; background: var(--ground); color: var(--ink); overscroll-behavior: none; }
+body { font: 16px/1.3 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; font-variant-numeric: tabular-nums; user-select: none; -webkit-user-select: none; }
+button { font: inherit; color: inherit; border: 0; padding: 0; background: none; touch-action: manipulation; -webkit-tap-highlight-color: transparent; }
+button:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
+
+#app {
+  height: 100dvh; display: grid; gap: var(--gap);
+  grid-template: "video facts" 116px "map map" minmax(0, 1fr) "orders orders" auto / 154px minmax(0, 1fr);
+  padding: max(var(--gap), env(safe-area-inset-top)) max(var(--gap), env(safe-area-inset-right)) max(var(--gap), env(safe-area-inset-bottom)) max(var(--gap), env(safe-area-inset-left));
+}
+
+/* Camera */
+#video { grid-area: video; position: relative; overflow: hidden; border-radius: 10px; background: var(--raised); }
+#picture { width: 100%; height: 100%; object-fit: cover; display: block; }
+#picture-note { position: absolute; inset: auto 0 0; padding: 4px 8px; font-size: 13px; color: var(--ink); background: rgb(14 18 20 / .8); }
+#picture[hidden] + #picture-note { inset: 0; display: grid; place-items: center; color: var(--dim); background: none; }
+#picture.old { filter: grayscale(1) brightness(.5); }
+#kind { display: none; }
+.big-picture #kind { grid-area: video; place-self: end; display: block; z-index: 1; width: 96px; height: 76px; margin: 8px; border-radius: 10px; border: 2px solid var(--edge); background: rgb(27 34 38 / .92); font-weight: 600; }
+.big-picture #picture-note { font-size: 16px; text-align: left; }  /* the button that changes the camera is on the right */
+.big-picture #app { grid-template: "facts facts" 116px "video video" minmax(0, 1fr) "orders orders" auto / 154px minmax(0, 1fr); }
+.big-picture #map { grid-area: video; visibility: hidden; }
+.big-picture #alarm { visibility: visible; z-index: 1; }
+.big-picture #picture { object-fit: contain; }
+
+/* What it is doing, and for how much longer */
+#facts { grid-area: facts; display: flex; flex-direction: column; justify-content: center; min-width: 0; padding: 0 4px; }
+#mission { font-size: 22px; line-height: 1.15; font-weight: 700; text-wrap: balance; }
+#why { font-size: 14px; color: var(--dim); }
+#battery { display: flex; flex-wrap: wrap; align-items: center; gap: 0 8px; margin-top: 6px; }
+#cell { width: 44px; height: 18px; border: 2px solid var(--dim); border-radius: 4px; padding: 2px; }
+#charge { height: 100%; width: 0; background: var(--good); border-radius: 1px; }
+.low #charge { background: var(--bad); }
+#percent { font-size: 20px; }
+#left { flex-basis: 100%; font-size: 14px; color: var(--dim); }
+
+/* Floor plan */
+#map { grid-area: map; position: relative; overflow: hidden; border-radius: 10px; background: #12181b; }
+#plan { position: absolute; inset: 0; width: 100%; height: 100%; touch-action: none; }
+#storeys { position: absolute; right: 0; bottom: 0; display: flex; flex-direction: column-reverse; }
+#storeys button, #centre { width: 72px; height: 72px; padding: 6px; }
+#storeys span { height: 100%; display: grid; place-items: center; border-radius: 10px; border: 2px solid var(--edge); background: rgb(27 34 38 / .92); font-size: 20px; font-weight: 700; }
+#storeys [aria-pressed="true"] span { background: var(--ink); border-color: var(--ink); color: var(--ground); }
+#storeys .drone span::after { content: ""; width: 10px; height: 10px; margin-top: -10px; border-radius: 50%; background: var(--drone); outline: 2px solid var(--ground); }
+#centre { position: absolute; left: 6px; bottom: 34px; border-radius: 10px; border: 2px solid var(--edge); background: rgb(27 34 38 / .92); font-weight: 600; font-size: 14px; }
+
+/* Something is lost. Each kind looks different, and what is old turns grey. */
+#alarm { position: absolute; inset: 0 0 auto; display: grid; padding: 10px 14px; font-size: 15px; }
+#alarm strong { font-size: 18px; }
+#alarm.station { background: var(--alarm); color: #fff; }
+#alarm.drone { background: var(--ground); color: var(--ink); border: 3px dashed var(--bad); border-radius: 10px; }
+.station-lost #plan, .station-lost #picture { filter: grayscale(1) brightness(.6); }
+.station-lost #facts, .drone-lost #facts { opacity: .6; }
+#stop { position: absolute; inset: 0; display: grid; place-content: center; gap: 8px; padding: 24px; text-align: center; background: #12181b; }
+#stop h2 { font-size: 22px; text-wrap: balance; }
+#stop p { color: var(--dim); max-width: 34ch; }
+
+/* Orders */
+#orders { grid-area: orders; display: grid; gap: var(--gap); grid-template: "launch scout peek" var(--tap) "recall recall recall" 96px / 1fr 1fr 1fr; }
+#orders button { display: grid; align-content: center; justify-items: center; gap: 2px; border-radius: 12px; border: 2px solid var(--edge); background: var(--raised); }
+#orders b { font-size: 18px; letter-spacing: .03em; }
+#orders small { font-size: 13px; line-height: 1.15; color: var(--dim); }
+#orders button:active { transform: scale(.98); }
+#orders button:disabled { border-color: transparent; background: none; }
+#orders button:disabled b { color: #6d7a81; font-weight: 600; }
+#orders .busy { border: 2px dashed var(--ink); }
+#orders .good { border-color: var(--good); }
+#orders .good small { color: var(--good); }
+#orders .bad { border-color: var(--bad); }
+#orders .bad small { color: var(--bad); }
+#launch { grid-area: launch; } #scout { grid-area: scout; } #peek { grid-area: peek; }
+#orders #recall { grid-area: recall; background: var(--recall); border: 4px solid var(--recall); color: #1a1200; }
+#orders #recall b { font-size: 28px; font-weight: 800; }
+#orders #recall small { font-size: 16px; font-weight: 600; color: #1a1200; }
+#orders #recall.busy { border: 4px dashed #1a1200; }
+#orders #recall.good { border-color: #1a1200; }
+#orders #recall.good small::before { content: "✓ "; }
+
+@media (max-width: 350px) { #app { grid-template-columns: 120px minmax(0, 1fr); } }
+
+/* Held sideways: the orders go to the right, under the thumb */
+@media (orientation: landscape) and (max-height: 560px) {
+  #app { grid-template: "video map orders" 116px "facts map orders" minmax(0, 1fr) / 154px minmax(0, 1fr) 236px; }
+  .big-picture #app { grid-template: "facts video orders" minmax(0, 1fr) / 154px minmax(0, 1fr) 236px; }
+  #facts { justify-content: start; }
+  #orders { grid-template: "launch scout" minmax(72px, 1fr) "peek peek" minmax(72px, 1fr) "recall recall" minmax(96px, 1.4fr) / 1fr 1fr; }
+}

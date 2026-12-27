@@ -30,6 +30,7 @@
 #include "buzz/mission_script.hpp"
 #include "buzz/navigator.hpp"
 #include "buzz/scan_picker.hpp"
+#include "buzz/warm_spots.hpp"
 #include "px4.hpp"
 
 namespace {
@@ -92,6 +93,7 @@ class PilotNode : public rclcpp::Node {
         [this](VehicleLocalPosition::ConstSharedPtr msg) { on_position(*msg); });
     vision_sub_ = create_subscription<VisionStatus>("/onboard/vision", 5, [this](VisionStatus::ConstSharedPtr msg) { on_vision(*msg); });
     depth_sub_ = create_subscription<Image>("/drone/tof", rclcpp::QoS(1).best_effort(), [this](Image::ConstSharedPtr msg) { on_depth(*msg); });
+    thermal_sub_ = create_subscription<Image>("/drone/thermal", rclcpp::QoS(1).best_effort(), [this](Image::ConstSharedPtr msg) { on_thermal(*msg); });
     battery_sub_ = create_subscription<BatteryState>("/drone/battery", rclcpp::QoS(5).best_effort(), [this](BatteryState::ConstSharedPtr msg) {
       navigator_.see_battery(buzz_onboard::seconds(msg->header.stamp), static_cast<double>(msg->voltage) * -static_cast<double>(msg->current), msg->percentage);
     });
@@ -185,6 +187,18 @@ class PilotNode : public rclcpp::Node {
     if (state_.armed && !state_.landed) share(taken_s, *pose, seen.dusty);
   }
 
+  void on_thermal(const Image& msg) {
+    const double taken_s = buzz_onboard::seconds(msg.header.stamp);
+    const auto pose = history_.at(taken_s);
+    if (!pose || msg.encoding != "mono16") return;
+    thermal_.time_s = taken_s;
+    thermal_.attitude = pose->attitude;
+    thermal_.width = static_cast<int>(msg.width);
+    thermal_.height = static_cast<int>(msg.height);
+    thermal_.warmth.resize(msg.data.size() / sizeof(std::uint16_t));
+    std::memcpy(thermal_.warmth.data(), msg.data.data(), thermal_.warmth.size() * sizeof(std::uint16_t));
+  }
+
   // For the map on the station. The drone itself does not need it.
   void share(double taken_s, const buzz::Pose& pose, bool dusty) {
     const auto scan = scans_.offer(taken_s, pose, camera_, depth_, dusty, trust_);
@@ -199,6 +213,7 @@ class PilotNode : public rclcpp::Node {
     msg.own_map = {own.x, own.y, own.z};
     msg.depth = scan->depth;
     msg.width = static_cast<std::uint16_t>(buzz::ScanConfig{}.width);
+    msg.warm = warm_spots_.find(thermal_, *scan, camera_, depth_);
     scan_pub_->publish(msg);
   }
 
@@ -366,6 +381,8 @@ class PilotNode : public rclcpp::Node {
   buzz::Navigator navigator_;
   buzz::DepthCamera camera_{};
   buzz::ScanPicker scans_{};
+  buzz::WarmSpots warm_spots_{};
+  buzz::ThermalPicture thermal_{};
   buzz::PoseHistory history_;
   buzz::VehicleState state_{};
   std::vector<float> depth_;
@@ -388,7 +405,7 @@ class PilotNode : public rclcpp::Node {
   rclcpp::Subscription<VehicleOdometry>::SharedPtr odometry_sub_;
   rclcpp::Subscription<VehicleLocalPosition>::SharedPtr position_sub_;
   rclcpp::Subscription<VisionStatus>::SharedPtr vision_sub_;
-  rclcpp::Subscription<Image>::SharedPtr depth_sub_;
+  rclcpp::Subscription<Image>::SharedPtr depth_sub_, thermal_sub_;
   rclcpp::Subscription<BatteryState>::SharedPtr battery_sub_;
   rclcpp::Subscription<PilotRequest>::SharedPtr request_sub_;
   rclcpp::Subscription<buzz_msgs::msg::Operator>::SharedPtr operator_sub_;

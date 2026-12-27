@@ -1,5 +1,7 @@
 // Translates between the drone's own messages and interfaces/link.proto, which the station speaks.
 // It runs on its own: without it, or without a station, the drone flies all the same.
+#include <atomic>
+#include <cstring>
 #include <fstream>
 #include <limits>
 #include <memory>
@@ -7,6 +9,7 @@
 #include <string>
 #include <vector>
 
+#include <turbojpeg.h>
 #include <zlib.h>
 
 #include <buzz_msgs/msg/flight_status.hpp>
@@ -14,8 +17,11 @@
 #include <buzz_msgs/msg/pilot_request.hpp>
 #include <buzz_msgs/msg/scan.hpp>
 #include <rclcpp/rclcpp.hpp>
+#include <sensor_msgs/msg/image.hpp>
 
+#include "buzz/screen.hpp"
 #include "link.pb.h"
+#include "px4.hpp"
 #include "radio_port.hpp"
 
 namespace {
@@ -24,8 +30,14 @@ using FlightStatus = buzz_msgs::msg::FlightStatus;
 using PilotRequest = buzz_msgs::msg::PilotRequest;
 using ScanMsg = buzz_msgs::msg::Scan;
 using OperatorMsg = buzz_msgs::msg::Operator;
+using Image = sensor_msgs::msg::Image;
+using Kind = buzz::link::Picture::Kind;
 
 constexpr double kStatusPeriodS = 0.5;
+constexpr auto kFilmPeriod = std::chrono::milliseconds(200);  // 5 pictures per second at most
+constexpr int kJpegQuality = 40;
+constexpr std::size_t kPartBytes = 1100;       // with everything around it, one packet of the radio
+constexpr double kLittleRoom = 19000.0;        // bytes per second. With less, a camera picture is sent at half the size
 
 // In a file every message is preceded by its length as 4 bytes, lowest first.
 std::string framed(const std::string& message) {
@@ -61,6 +73,29 @@ std::string packed(const ScanMsg& msg) {
   return out;
 }
 
+class Jpeg {
+ public:
+  Jpeg() : handle_(tjInitCompress()) {}
+  Jpeg(const Jpeg&) = delete;
+  Jpeg& operator=(const Jpeg&) = delete;
+  ~Jpeg() {
+    tjFree(out_);
+    tjDestroy(handle_);
+  }
+  // Empty if it does not work out.
+  std::string of(const buzz::GreyPicture& picture) {
+    unsigned long size = 0;
+    tjFree(out_);
+    out_ = nullptr;
+    if (tjCompress2(handle_, picture.pixels.data(), picture.width, 0, picture.height, TJPF_GRAY, &out_, &size, TJSAMP_GRAY, kJpegQuality, 0) != 0) return {};
+    return {reinterpret_cast<const char*>(out_), size};
+  }
+
+ private:
+  tjhandle handle_;
+  unsigned char* out_{nullptr};
+};
+
 class LinkNode : public rclcpp::Node {
  public:
   LinkNode()
@@ -72,6 +107,7 @@ class LinkNode : public rclcpp::Node {
     if (!record.empty()) record_.open(record, std::ios::binary);
     scan_sub_ = create_subscription<ScanMsg>("/onboard/scan", rclcpp::QoS(50).reliable(), [this](ScanMsg::ConstSharedPtr msg) { on_scan(*msg); });
     status_sub_ = create_subscription<FlightStatus>("/onboard/flight_status", 5, [this](FlightStatus::ConstSharedPtr msg) { on_status(*msg); });
+    film_timer_ = rclcpp::create_timer(this, std::make_shared<rclcpp::Clock>(RCL_STEADY_TIME), kFilmPeriod, [this] { film(); });
   }
 
  private:
@@ -94,7 +130,8 @@ class LinkNode : public rclcpp::Node {
     std::optional<OperatorMsg> where;
     if (in.has_operator_()) where = to_ros(in.operator_());
     const auto& have = in.have();
-    return buzz_onboard::Heard{{have.next(), have.beyond(), have.station(), have.drone()}, [this, msg, where] {
+    return buzz_onboard::Heard{{have.next(), have.beyond(), have.station(), have.drone(), have.picture()}, [this, msg, where, show = in.show()] {
+      show_ = show;
       request_pub_->publish(msg);
       if (where) operator_pub_->publish(*where);
     }};
@@ -116,11 +153,61 @@ class LinkNode : public rclcpp::Node {
     scan.mutable_own_map()->set_y(static_cast<float>(msg.own_map[1]));
     scan.mutable_own_map()->set_z(static_cast<float>(msg.own_map[2]));
     scan.set_packed(packed(msg));
+    scan.set_warm(msg.warm.data(), msg.warm.size());
     // Numbered here and not by the pilot: a number that is missing would stop the map for good.
     radio_.add_scan([&](std::uint32_t number) {
       scan.set_seq(number);
       return record(out);
     });
+  }
+
+  // The drone only looks at its pictures while somebody else does: that saves power and radio.
+  void film() {
+    const Kind kind = show_;
+    if (kind != filming_) {
+      filming_ = kind;
+      image_.reset();
+      image_sub_.reset();
+      const char* topic = kind == buzz::link::Picture::VIDEO ? "/drone/stereo/left" : kind == buzz::link::Picture::THERMAL ? "/drone/thermal" : nullptr;
+      if (topic != nullptr) image_sub_ = create_subscription<Image>(topic, rclcpp::QoS(1).best_effort(), [this](Image::ConstSharedPtr msg) { image_ = std::move(msg); });
+    }
+    if (!image_) return;
+    const auto room = radio_.room_for_picture();
+    if (!room) return;
+    const auto jpeg = jpeg_.of(kind == buzz::link::Picture::VIDEO ? camera_picture(*image_, *room) : thermal_picture(*image_));
+    if (!jpeg.empty()) send(jpeg, kind, buzz_onboard::seconds(image_->header.stamp));
+    image_.reset();  // the same one twice is of no use
+  }
+
+  static buzz::GreyPicture camera_picture(const Image& image, double room) {
+    if (image.encoding != "mono8" || image.data.size() < static_cast<std::size_t>(image.step) * image.height) return {};
+    return buzz::shrunk(image.data.data(), static_cast<int>(image.width), static_cast<int>(image.height), static_cast<int>(image.step), room < kLittleRoom ? 4 : 2);
+  }
+
+  static buzz::GreyPicture thermal_picture(const Image& image) {
+    std::vector<std::uint16_t> warmth(static_cast<std::size_t>(image.width) * image.height);
+    if (image.encoding != "mono16" || image.data.size() != warmth.size() * sizeof(std::uint16_t)) return {};
+    std::memcpy(warmth.data(), image.data.data(), image.data.size());
+    return buzz::to_grey(warmth, static_cast<int>(image.width), static_cast<int>(image.height));
+  }
+
+  void send(const std::string& jpeg, Kind kind, double taken_s) {
+    const auto parts = buzz::cut_up(jpeg, kPartBytes);
+    std::vector<std::string> packets;
+    ++pictures_;
+    for (std::size_t i = 0; i < parts.size(); ++i) {
+      buzz::link::ToStation out;
+      auto& picture = *out.mutable_picture();
+      picture.set_number(pictures_);
+      picture.set_time_s(taken_s);
+      picture.set_kind(kind);
+      picture.set_part(static_cast<std::uint32_t>(i));
+      picture.set_parts(static_cast<std::uint32_t>(parts.size()));
+      picture.set_data(parts[i]);
+      out.set_drone(start_);
+      packets.push_back(out.SerializeAsString());  // not recorded: that would be 30 kB per second
+    }
+    radio_.set_picture(pictures_, std::move(packets));
   }
 
   void on_status(const FlightStatus& msg) {
@@ -160,11 +247,18 @@ class LinkNode : public rclcpp::Node {
   const std::uint32_t start_{std::random_device{}() | 1U};  // see interfaces/link.proto. Never 0
   rclcpp::Publisher<PilotRequest>::SharedPtr request_pub_;
   rclcpp::Publisher<OperatorMsg>::SharedPtr operator_pub_;
+  std::atomic<Kind> show_{buzz::link::Picture::NONE};  // what somebody is looking at. Written by the radio's thread
+  Kind filming_{buzz::link::Picture::NONE};
+  std::uint32_t pictures_{0};
+  Jpeg jpeg_;
+  Image::ConstSharedPtr image_;  // the newest one that has not been sent
   buzz_onboard::RadioPort radio_;
   std::ofstream record_;
   std::string last_;
   double last_s_{-1.0};
   rclcpp::Subscription<ScanMsg>::SharedPtr scan_sub_;
+  rclcpp::Subscription<Image>::SharedPtr image_sub_;
+  rclcpp::TimerBase::SharedPtr film_timer_;
   rclcpp::Subscription<FlightStatus>::SharedPtr status_sub_;
 };
 

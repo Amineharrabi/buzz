@@ -18,7 +18,11 @@ class FixedViews(Scout):
     failed: int = 0
 
     def choose(self, mapper: Mapper, drone: Point, home: Point, seconds_left: float, way_home_m: float) -> View | None:
-        self.goal = self.views[0] if self.views else None
+        self.goal = next(iter(self.views), None)
+        return self.goal
+
+    def behind_next_opening(self, mapper: Mapper, drone: Point, yaw: float, home: Point, seconds_left: float, way_home_m: float, within_m: float) -> View | None:
+        self.goal = next((v for v in self.views if v.way_m <= within_m), None)
         return self.goal
 
     def goal_failed(self) -> None:
@@ -211,3 +215,142 @@ def test_recall_right_after_launch() -> None:
     drone.phase = "climbing"
     again = commander.step(0.3, drone)
     assert again and again.kind is Kind.GO_HOME and again.id > recall.id
+
+
+def test_launch_only_takes_off() -> None:
+    commander, drone = Commander(Mapper(), FixedViews(views=[view(2.0)])), Drone()
+    commander.launch()
+    launch = commander.step(0.0, drone)
+    assert launch and launch.kind is Kind.LAUNCH
+    drone.answer(launch, "idle")
+    assert all(commander.step(1.0 + 0.1 * i, drone) is None for i in range(100))
+    commander.start_scouting()
+    assert until_asked(commander, drone, 20.0)[1].kind is Kind.GO_TO
+
+
+def peeking(views: list[View]) -> tuple[Commander, Drone]:
+    commander, drone = Commander(Mapper(), FixedViews(views=views)), Drone()
+    commander.peek()
+    launch = commander.step(0.0, drone)
+    assert launch and launch.kind is Kind.LAUNCH
+    drone.answer(launch, "idle")
+    return commander, drone
+
+
+def looks_round_and_comes_home(commander: Commander, drone: Drone, now: float, x: float) -> None:
+    """The drone has just arrived behind the opening."""
+    drone.phase, drone.goal_result, drone.position = "idle", "reached", SimpleNamespace(x=x, y=0.0, z=1.0)
+    for _ in range(commander.config.turns):
+        now, request = until_asked(commander, drone, now + 5)
+        assert request.kind is Kind.GO_TO and request.goal == (x, 0.0, 1.0) and request.yaw and abs(request.yaw) > 2
+        drone.answer(request, "going")
+        assert commander.step(now + 0.1, drone) is None
+        drone.phase = "idle"
+    assert until_asked(commander, drone, now + 5)[1].kind is Kind.GO_HOME
+    assert commander.outcome == "looked"
+
+
+def test_a_peek_is_one_look_and_straight_back() -> None:
+    commander, drone = peeking([view(9.0), view(2.5)])
+    now, request = until_asked(commander, drone, 1.0)
+    assert request.goal == (2.5, 0.0, 1.0)  # the other one is too far for a peek
+    drone.answer(request, "going")
+    assert all(commander.step(now + 0.1 * i, drone) is None for i in range(1, 50))  # nothing on the way distracts it
+    looks_round_and_comes_home(commander, drone, now + 5, 2.5)
+
+
+def test_a_peek_that_was_refused_or_lost_has_not_been_done() -> None:
+    commander, drone = peeking([view(2.5)])
+    now, request = until_asked(commander, drone, 1.0)
+    drone.answer(request, "holding")  # the drone could not see well enough at that moment
+    drone.accepted = False
+    assert commander.step(now + 0.1, drone) is None
+    drone.phase, drone.accepted = "idle", True
+    drone.request_id = 0              # so that nothing but the answer to a new request counts
+    now, again = until_asked(commander, drone, now + 1)
+    assert again.goal == (2.5, 0.0, 1.0) and again.id > request.id
+    assert commander.step(now + 3, None) is None  # now the radio is silent, and the drone has never heard of it
+    now, third = until_asked(commander, drone, now + 10)
+    assert third.goal == (2.5, 0.0, 1.0) and third.id > again.id
+    drone.answer(third, "going")
+    commander.step(now + 0.1, drone)
+    looks_round_and_comes_home(commander, drone, now, 2.5)
+
+
+def test_a_peek_whose_answer_was_lost_is_not_done_twice() -> None:
+    commander, drone = peeking([view(2.5)])
+    now, request = until_asked(commander, drone, 1.0)
+    assert commander.step(now + 3, None) is None  # the drone has heard it, but nobody has heard the drone
+    drone.answer(request, "idle")
+    looks_round_and_comes_home(commander, drone, now + 10, 2.5)
+
+
+def test_a_place_out_of_reach_is_no_peek_either() -> None:
+    commander, drone = peeking([view(2.5)])
+    now, request = until_asked(commander, drone, 1.0)
+    drone.answer(request, "going")
+    commander.step(now + 0.1, drone)
+    drone.phase, drone.goal_result, commander.scout.views = "idle", "unreachable", [view(-2.0)]  # type: ignore[attr-defined]
+    assert until_asked(commander, drone, now + 1)[1].goal == (-2.0, 0.0, 1.0)
+
+
+def test_a_peek_while_the_drone_flies_somewhere_else_begins_at_once() -> None:
+    commander, drone = flying([view(9.0)])
+    now, far = until_asked(commander, drone, 1.0)
+    commander.peek()
+    drone.answer(far, "going")
+    assert commander.step(now + 0.1, drone) is None and not commander._peeked  # that yes was to the goal of before
+    now, still = now + 1.2, commander.step(now + 1.2, drone)
+    assert still is None and commander.scout.goal == view(9.0)                 # it knows no opening here, so it flies on
+    commander.scout.views = [view(2.5)]  # type: ignore[attr-defined]
+    now, request = until_asked(commander, drone, now + 0.1)
+    assert drone.phase == "going" and request.goal == (2.5, 0.0, 1.0)
+    drone.answer(request, "going")
+    assert all(commander.step(now + 0.1 * i, drone) is None for i in range(1, 50))
+    looks_round_and_comes_home(commander, drone, now + 5, 2.5)
+
+
+def test_without_an_opening_it_looks_round_first_and_says_so() -> None:
+    commander, drone = peeking([])
+    now = 1.0
+    for _ in range(commander.config.turns):
+        now, request = until_asked(commander, drone, now)
+        assert request.goal == (0.0, 0.0, 1.0) and request.yaw and abs(request.yaw) > 2
+        drone.answer(request, "going")
+        commander.step(now + 0.1, drone)
+        drone.phase, drone.goal_result, now = "idle", "reached", now + 5
+    assert until_asked(commander, drone, now)[1].kind is Kind.GO_HOME and commander.outcome == "found no opening"
+
+
+def test_a_station_that_starts_again_does_not_turn_a_recalled_drone_round() -> None:
+    """It was started with --scout, and the operator has pressed RECALL since."""
+    commander = Commander(Mapper(), FixedViews(views=[view(2.0)]))
+    commander.start_scouting(by_hand=False)
+    drone = Drone(phase="returning", home_cause="asked", request_id=17)
+    assert all(commander.step(0.1 * i, drone) is None for i in range(50))
+    drone.home_cause = "link_lost"  # nobody has asked for this
+    request = commander.step(6.0, drone)
+    assert request and request.kind is Kind.RESUME
+    drone.home_cause = "asked"
+    drone.answer(request, "returning")
+    commander.start_scouting()      # but now somebody wants it
+    request = commander.step(7.0, drone)
+    assert request and request.kind is Kind.RESUME
+
+
+def test_scouting_can_go_on_after_a_recall() -> None:
+    commander, drone = flying([view(2.0)])
+    now, request = until_asked(commander, drone, 1.0)
+    drone.answer(request, "going")
+    commander.recall()
+    home = commander.step(now + 0.1, drone)
+    assert home and home.kind is Kind.GO_HOME
+    drone.answer(home, "returning")
+    drone.home_cause = "asked"
+    assert commander.step(now + 0.2, drone) is None
+    commander.start_scouting()
+    again = commander.step(now + 0.3, drone)
+    assert again and again.kind is Kind.RESUME
+    drone.home_cause = "battery"  # but not against the drone's own reasons
+    drone.answer(again, "returning")
+    assert all(commander.step(now + 0.4 + 0.1 * i, drone) is None for i in range(30))

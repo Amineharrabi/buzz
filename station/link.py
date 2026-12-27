@@ -70,7 +70,7 @@ def to_scan(message: link_pb2.Scan, camera: Camera) -> Scan:
     p, q, own = message.position, message.attitude, message.own_map
     return Scan(message.seq, message.time_s, (p.x, p.y, p.z), (q.w, q.x, q.y, q.z),
                 depth.reshape(camera.height, camera.width), message.drift_m,
-                (own.x, own.y, own.z) if message.HasField("own_map") else None)
+                (own.x, own.y, own.z) if message.HasField("own_map") else None, message.warm)
 
 
 def fill(out: link_pb2.Request, request: Request) -> None:

@@ -13,6 +13,7 @@ import numpy as np
 from buzz_views import find_views, look
 from scipy.spatial import ConvexHull, QhullError
 
+from station.exploring.openings import OpeningConfig, room_of, rooms_at
 from station.mapping.mapper import FREE, SOLID, Mapper
 
 Point = tuple[float, float, float]
@@ -39,6 +40,8 @@ class ScoutConfig:
     ban_m: float = 0.7               # stay away from places that could not be reached
     worth_changing: float = 2.0      # a new goal must be this much better than the one the drone is flying to
     nearly_seen: float = 0.35        # the current goal is done when it shows less than this share of what it promised
+    opening: OpeningConfig = field(default_factory=OpeningConfig)
+    turning_back_m: float = 1.5      # an opening right behind the drone counts as so much further away than one ahead (guess)
 
 
 @dataclass(frozen=True)
@@ -68,13 +71,43 @@ class Scout:
 
         seconds_left is how long the drone could hover before it has to go home, and way_home_m how far that is.
         """
-        views = [v for v in look_for_views(mapper, drone, home, self.config, self.tired) if self._allowed(v, seconds_left, way_home_m)]
+        views = self._views(mapper, drone, home, seconds_left, way_home_m)
         best = max(views, key=lambda v: v.value(self.config), default=None)
         if best and self.goal and (current := self._current(views)):
             if best.value(self.config) < self.config.worth_changing * current.value(self.config):
                 return self.goal
         self.goal = best
         return best
+
+    def behind_next_opening(self, mapper: Mapper, drone: Point, yaw: float, home: Point, seconds_left: float, way_home_m: float, within_m: float) -> View | None:
+        """The view that shows most, in the first room behind an opening that the drone finds ahead, or None if there is no opening within
+        this way. Never one on this side, however much that would show."""
+        views = [v for v in self._views(mapper, drone, home, seconds_left, way_home_m) if v.way_m <= within_m]
+        behind = self._by_room(mapper, drone, views) if views else {}
+        nearest = min(behind.values(), key=lambda room: min(self._way_and_turn(v, drone, yaw) for v in room), default=[])
+        self.goal = max(nearest, key=lambda v: v.gain_m3, default=None)
+        return self.goal
+
+    def _by_room(self, mapper: Mapper, drone: Point, views: list[View]) -> dict[int, list[View]]:
+        """The views in other rooms than the drone's."""
+        c, r = self.config.opening, mapper.config.resolution
+        places = np.floor(np.array([drone, *(v.place for v in views)]) / r).astype(int) - mapper.first
+        margin = round((c.widest_m + c.passed_m) / r)  # everything that can make an opening
+        low, high = np.maximum(places.min(axis=0) - margin, 0)[:2], np.minimum(places.max(axis=0) + margin + 1, mapper.shape)[:2]
+        rooms = rooms_at(mapper.state[low[0]:high[0], low[1]:high[1]], int(places[0, 2]), r, c)
+        columns = (places[:, :2] - low).tolist()
+        own, found = room_of(rooms, (columns[0][0], columns[0][1]), r, c), dict[int, list[View]]()
+        for view, (x, y) in zip(views, columns[1:]):
+            if own and rooms[x, y] not in (0, own):
+                found.setdefault(int(rooms[x, y]), []).append(view)
+        return found
+
+    def _way_and_turn(self, view: View, drone: Point, yaw: float) -> float:
+        side = abs(math.remainder(math.atan2(view.place[1] - drone[1], view.place[0] - drone[0]) - yaw, 2 * math.pi))
+        return view.way_m + self.config.turning_back_m * side / math.pi
+
+    def _views(self, mapper: Mapper, drone: Point, home: Point, seconds_left: float, way_home_m: float) -> list[View]:
+        return [v for v in look_for_views(mapper, drone, home, self.config, self.tired) if self._allowed(v, seconds_left, way_home_m)]
 
     def looked(self, mapper: Mapper, drone: Point, yaw: float) -> None:
         """The map just took in a picture from here."""

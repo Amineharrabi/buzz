@@ -18,7 +18,23 @@ message Scan {
   bytes depth = 5;
   float drift_m = 6;      // how far the position may have drifted since the previous scan, level and typically
   Vec3 own_map = 7;       // the same position on the drone's own map, which it corrects with what it sees
+  bytes warm = 9;         // pixels of this picture that are warmer than what is around them, as runs of 4 bytes: row, first column, count, kelvin above it
   bytes packed = 8;       // instead of depth: each pixel minus the one to its left, then zlib. Fits in one packet
+}
+
+// One packet of a picture for the operator's screen. Only new ones are of use, so nothing here is ever sent again.
+message Picture {
+  enum Kind {
+    NONE = 0;
+    VIDEO = 1;
+    THERMAL = 2;
+  }
+  uint32 number = 1;   // counts up from 1, for both kinds together
+  double time_s = 2;   // when it was taken, by the drone's clock
+  Kind kind = 3;
+  uint32 part = 4;     // from 0
+  uint32 parts = 5;    // a picture does not fit into one packet
+  bytes data = 6;      // this part of the JPEG
 }
 
 message Status {
@@ -61,6 +77,7 @@ message Have {
   uint64 beyond = 2;   // and scan next + 1 + i for every bit i that is set
   uint32 station = 3;  // a random number that the station chose when it started. A new one means that it has nothing any more
   uint32 drone = 4;    // the drone's number, see ToStation, that this is about. 0 if the station has not heard the drone yet
+  uint32 picture = 5;  // the newest picture that has arrived completely. The next one waits for that
 }
 
 // Where the operator is, so the drone finds them when they have walked on. In the drone's own frame, like the scans.
@@ -80,12 +97,14 @@ message ToDrone {
   Request request = 1;  // repeated until the drone's status answers it
   Have have = 2;
   Operator operator = 3;  // missing if nobody knows where the operator is
+  Picture.Kind show = 4;  // what somebody is looking at. NONE costs no radio time
 }
 
 message ToStation {
   oneof what {
     Scan scan = 1;
     Status status = 2;
+    Picture picture = 4;
   }
   uint32 drone = 3;  // a random number that the drone chose when it started. A new one means that the scans count from 0 again
 }

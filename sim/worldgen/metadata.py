@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from sim.worldgen.params import WorldParams
-from sim.worldgen.scene import Rect, Room, Scene, Smoke, Solid
+from sim.worldgen.scene import Heat, Rect, Room, Scene, Smoke, Solid
 from sim.worldgen.voxels import Reach
 
 SCHEMA_VERSION = 1
@@ -27,6 +27,7 @@ def to_dict(scene: Scene, params: WorldParams, reach: Reach, attempt: int) -> di
         "ambient": scene.ambient,
         "dust": scene.dust,
         "smoke": [asdict(s) for s in scene.smoke],
+        "heat": [asdict(h) for h in scene.heat],
         "rooms": [{"level": r.level, "rect": list(asdict(r.rect).values()), "lamp": r.lamp, "textured": r.textured} for r in scene.rooms],
         "hazards": dict(sorted(scene.counts.items())),
         "reachable": {"share": reach.share, "per_level": list(reach.per_level)},
@@ -47,4 +48,5 @@ def load_scene(path: Path) -> Scene:
         solids=[Solid(s["kind"], s["shape"], tuple(s["centre"]), tuple(s["size"]), s["material"], tuple(s["rpy"]), s["level"]) for s in data["solids"]],
         smoke=[Smoke(tuple(s["centre"]), s["radius"], s["extinction"]) for s in data["smoke"]],
         counts=data["hazards"],
+        heat=[Heat(h["kind"], tuple(h["centre"]), tuple(h["size"]), h["kelvin"], h["level"]) for h in data.get("heat", [])],  # none in files from before M7
     )

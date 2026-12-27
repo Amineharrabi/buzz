@@ -18,7 +18,8 @@ import signal
 import socket
 import threading
 import time
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
+from functools import partial
 from pathlib import Path
 from types import FrameType
 from typing import Any
@@ -31,7 +32,10 @@ from station.companion import Companion, Known
 from station.link import BrokenStream, to_scan
 from station.mapping.layout import save_layout
 from station.mapping.mapper import Mapper, MapperConfig
+from station.phone.phone import Phone
+from station.pictures import Shot
 from station.radio import RadioEnd
+from station.watching.watcher import Watcher
 
 REFRESH_S = 0.5
 THINK_S = 0.1
@@ -51,11 +55,13 @@ def clock() -> float:
 class Station:
     """Everything the station knows about this flight."""
 
-    def __init__(self, save: Path | None = None, recall_after_s: float | None = None, dock_height_m: float = 0.0) -> None:
+    def __init__(self, save: Path | None = None, recall_after_s: float | None = None, dock_height_m: float = 0.0,
+                 phone: Callable[[Commander], Phone] | None = None) -> None:
         self.commander, self.save = Commander(Mapper(MapperConfig.from_dock(dock_height_m)), first_id=int(time.time())), save
         self.companion, self.known = Companion(), _known(save / KNOWN) if save else None
         self.drone = 0  # the number of its start, see station/radio.py
         self.status: Any = None
+        self.watcher, self.phone = Watcher(self.commander), None if phone is None else phone(self.commander)
         self.unreadable = 0
         self.log = (save / "station.jsonl").open("w", encoding="utf-8") if save else None
         self.requests = (save / "requests.jsonl").open("w", encoding="utf-8") if save else None
@@ -87,6 +93,9 @@ class Station:
             return
         started = time.perf_counter()
         cells = self.commander.take(scan)
+        self.watcher.take(scan)
+        if self.phone:
+            self.phone.desk.saw(scan)
         added = time.perf_counter()
         redrawn = clock() - self.refreshed_s >= REFRESH_S
         if redrawn:
@@ -141,6 +150,11 @@ class Station:
             fresh.write_text(json.dumps(dataclasses.asdict(known)), encoding="utf-8")
             os.replace(fresh, self.save / KNOWN)
 
+    def tell_phone(self, status: Any, connected: bool, heard_s: float, now_s: float) -> None:
+        """And do what the operator wants. Has to come before think."""
+        if self.phone:
+            self.phone.step(status, connected, heard_s, now_s, self.companion.home(), self.watcher.markers())
+
     def think(self, now_s: float, behind: bool = False) -> Request | None:
         """What to ask the drone for now, if anything."""
         self._recall_in_time(now_s)
@@ -178,6 +192,8 @@ class Station:
         self.mapper.refresh()
         if self.save:
             save_layout(self.mapper.layout, self.save / "map.npz")
+            markers = [{"kind": m.kind.value, "at": [round(v, 2) for v in m.at], "storey": m.storey} for m in self.watcher.markers()]
+            (self.save / "markers.json").write_text(json.dumps(markers), encoding="utf-8")
             used = resource.getrusage(resource.RUSAGE_SELF)
             (self.save / "station_usage.json").write_text(json.dumps({
                 "seconds": round(clock() - self.started_s, 1), "cpu_s": round(used.ru_utime + used.ru_stime, 1),
@@ -201,6 +217,8 @@ class Link:
     def __init__(self, host: str, port: int) -> None:
         self.end, self.lock = RadioEnd(secrets.randbits(32) | 1), threading.Lock()
         self.scans: queue.Queue[tuple[Any, int]] = queue.Queue()  # each with the number of the drone's start. None in front of the first one
+        self.on_shot: Callable[[Shot, float], None] | None = None  # called with every new picture and its age, on this thread
+        self.shown: Shot | None = None
         self.address, self.found, self.stop = (host, port), False, threading.Event()
         self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         self.thread = threading.Thread(target=self._run, daemon=True)
@@ -211,9 +229,19 @@ class Link:
         with self.lock:
             return self.end.status(clock()), self.end.drone
 
+    def heard(self) -> tuple[Any, bool, float]:
+        """The newest status, whether it still counts, and when anything was last heard."""
+        with self.lock:
+            return self.end.newest, self.end.connected(clock()), self.end.heard_s
+
     def ask(self, request: Request) -> None:
         with self.lock:
             self.end.ask(request)
+
+    def film(self, kind: int) -> None:
+        """What somebody is looking at, a link_pb2.Picture.Kind."""
+        with self.lock:
+            self.end.show = kind
 
     def follow(self, operator: Any, urgent: bool) -> None:
         """Where the operator is, for the drone."""
@@ -233,8 +261,13 @@ class Link:
                 if ready:
                     self._take_in(now)
                 packet = self.end.packet(now)
+                shot = self.end.pictures.newest
+                age_s = self.end.clock.age(shot.time_s, now) if shot else 0.0
             if packet:
                 self._send(packet)
+            if shot and shot is not self.shown and self.on_shot:
+                self.on_shot(shot, age_s)
+            self.shown = shot
 
     def _send(self, packet: bytes) -> None:
         """From the first one on, the socket takes packets from the drone only."""
@@ -292,8 +325,12 @@ def work(station: Station, link: Link, stop: threading.Event, chest: ChestPort |
             station.hear(*link.status())
             if chest:
                 link.follow(*station.operator())
+            station.tell_phone(*link.heard(), now)
+            link.film(station.phone.show if station.phone else 0)
             if request := station.think(now, behind=link.scans.qsize() >= BEHIND):
                 link.ask(request)
+                if station.phone:
+                    station.phone.desk.sent(request)
 
 
 def main() -> None:
@@ -304,11 +341,18 @@ def main() -> None:
     parser.add_argument("--save", type=Path)
     parser.add_argument("--scout", action="store_true", help="launch and explore as soon as the drone is there")
     parser.add_argument("--recall-after", type=float, help="seconds after the first goal, for tests")
+    parser.add_argument("--phone", help="host:port where the operator's phone reaches this station. Without it there is no phone page")
+    parser.add_argument("--page", type=Path, default=Path("/opt/buzz_ui"), help="folder with the compiled page, see ui/")
+    parser.add_argument("--identity", type=Path, default=Path("identity"), help="folder for the certificate and the phone's secret. Has to survive a restart")
     args = parser.parse_args()
     host, port = args.drone.rsplit(":", 1)
-    stop, station = threading.Event(), Station(args.save, args.recall_after, args.dock_height)
+    phone = None
+    if args.phone:
+        address, phone_port = args.phone.rsplit(":", 1)
+        phone = partial(Phone.paired, page=args.page, address=address, port=int(phone_port), folder=args.identity, clock=clock)
+    stop, station = threading.Event(), Station(args.save, args.recall_after, args.dock_height, phone)
     if args.scout:
-        station.commander.start_scouting()
+        station.commander.start_scouting(by_hand=False)
 
     def quit_(_signal: int, _frame: FrameType | None) -> None:
         stop.set()
@@ -316,8 +360,11 @@ def main() -> None:
     signal.signal(signal.SIGTERM, quit_)
     signal.signal(signal.SIGINT, quit_)
     link = Link(host, int(port))
+    link.on_shot = station.phone.film if station.phone else None
     work(station, link, stop, ChestPort(args.chest) if args.chest else None)
     link.close()
+    if station.phone:
+        station.phone.close()
     station.finish(link.end.longest_silence_s)
 
 

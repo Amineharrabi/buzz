@@ -1,6 +1,6 @@
 # Security of the radio link
 
-This is the design. **None of it is implemented yet:** in Phase 0 the link is simulated on one computer and is not encrypted.
+This is the design for the link between drone and station. **None of it is implemented yet:** in Phase 0 the link is simulated on one computer and is not encrypted.
 It has to be finished before the first flight with a real radio.
 
 ## What must not happen
@@ -64,8 +64,8 @@ scan was 1417 bytes. With the seal and the headers of IP and UDP it still fits i
 
 - **The drone** must have one open port, and it belongs to this link. **That is not so yet:** the uXRCE-DDS agent listens on every network of the board (`docker/onboard/entrypoint.sh`), and nothing
   limits ROS 2 to the board either. Whoever reaches these ports steers the drone without any key. In the simulator only containers of the same flight can reach them.
-- **The phone** talks to the station over the phone's own link (M7), which needs its own protection: TLS with a certificate that the phone learns from a
-  QR code on the station.
+- **The phone** talks to the station over the operator's Wi-Fi. That link **is** protected: TLS 1.3 with a certificate from the station's own authority, and a secret from the QR code. A QR code cannot make a
+  browser trust a certificate, so the authority has to be installed on the phone once, at home. See [phone.md](phone.md).
 - **Limits hold for the paired station too:** the drone checks every goal itself, and nobody can overrule its battery rule (D46).
 
 ## Before the first real flight

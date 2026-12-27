@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include <deque>
+#include <map>
 #include <random>
 #include <set>
 
@@ -27,6 +28,9 @@ struct Radio {
   double free_at{0.0};
   double status_every_s{1e9}, status_at{0.0}, latest_status_s{0.0};  // and how old the oldest one was on arrival
   bool up{true};
+  std::map<int, int> parts;                             // of each picture that have arrived
+  std::uint32_t made{0}, newest_picture{0};
+  int complete{0}, parts_each{0};                       // pictures; 0 parts: there is no camera
 
   void run(double seconds) {
     for (const double end = t + seconds; t < end; t += 0.01) {
@@ -34,10 +38,12 @@ struct Radio {
         status_at = t;
         out.set_status("s" + std::to_string(t));
       }
+      if (parts_each > 0 && out.wants_picture(t)) take_picture();
       while (const std::string* packet = out.next_packet(t)) send(*packet);
       while (!flying.empty() && flying.front().first <= t) {
         const std::string& packet = flying.front().second;
         if (packet[0] == 's') latest_status_s = std::max(latest_status_s, t - std::stod(packet.substr(1)));
+        else if (packet[0] == 'p') on_part(std::stoi(packet.substr(1)));
         else have.insert(std::stoi(packet));
         flying.pop_front();
       }
@@ -51,13 +57,22 @@ struct Radio {
     free_at = std::max(free_at, t) + 1.0 / packets_per_s;
     if (up && std::uniform_real_distribution<>(0, 1)(dice) >= loss) flying.emplace_back(free_at + delay, packet);
   }
+  void take_picture() {
+    ++made;
+    out.set_picture(made, std::vector<std::string>(static_cast<std::size_t>(parts_each), "p" + std::to_string(made) + std::string(1194, ' ')), t);
+  }
+  void on_part(int number) {
+    if (++parts[number] < parts_each) return;
+    ++complete;
+    newest_picture = std::max(newest_picture, static_cast<std::uint32_t>(number));
+  }
   void answer() {
     answered = t;
     std::uint32_t next = 0;
     while (have.contains(static_cast<int>(next))) ++next;
     std::uint64_t beyond = 0;
     for (std::uint32_t i = 0; i < 64; ++i) beyond |= std::uint64_t{have.contains(static_cast<int>(next + 1 + i))} << i;
-    out.on_have(t, {next, beyond, station, kDrone});
+    out.on_have(t, {next, beyond, station, kDrone, newest_picture});
   }
   void add(int from, int to) {
     for (int i = from; i < to; ++i) out.add_scan(std::to_string(i));
@@ -191,4 +206,75 @@ TEST(Outbox, ALongDelayIsNoLoss) {
   r.run(60.0);
   EXPECT_EQ(r.have.size(), 60U);
   EXPECT_LT(r.carried, 72);
+}
+
+TEST(Outbox, PicturesComeLast) {
+  Outbox out{kDrone};
+  out.on_have(0.0, {0, 0, kStation, kDrone});
+  EXPECT_TRUE(out.wants_picture(0.0));
+  out.set_picture(1, {"p1", "p2"}, 0.0);
+  out.add_scan("0");
+  out.set_status("s");
+  EXPECT_EQ(*out.next_packet(0.0), "s");
+  EXPECT_EQ(*out.next_packet(0.0), "0");
+  EXPECT_EQ(*out.next_packet(0.0), "p1");
+}
+
+TEST(Outbox, APictureLeavesRoomBetweenItsParts) {
+  Outbox out{kDrone};
+  out.on_have(0.0, {0, 0, kStation, kDrone});
+  out.set_picture(1, {std::string(1200, 'p'), std::string(1200, 'p')}, 0.0);
+  ASSERT_NE(out.next_packet(0.0), nullptr);
+  EXPECT_EQ(out.next_packet(0.01), nullptr);  // 1200 bytes at 30 kB/s take 0.04 s
+  EXPECT_NE(out.next_packet(0.05), nullptr);
+  EXPECT_FALSE(out.wants_picture(0.05));  // nobody knows yet whether it has arrived
+  out.on_have(0.2, {0, 0, kStation, kDrone, 1});
+  EXPECT_TRUE(out.wants_picture(0.2));
+}
+
+TEST(Outbox, ALostPictureIsNotRepeated) {
+  Radio r;
+  r.parts_each = 6;
+  r.loss = 0.1;
+  r.run(60.0);
+  EXPECT_GT(r.complete, 40);  // about half of them lose a part
+  for (const auto& [number, parts] : r.parts) EXPECT_LE(parts, 6) << number;
+}
+
+TEST(Outbox, PicturesFollowWhatTheRadioCarries) {
+  for (const double packets_per_s : {100.0, 12.0}) {  // 1 Mbit/s, and 115 kbit/s
+    Radio r;
+    r.packets_per_s = packets_per_s;
+    r.status_every_s = 0.5;
+    r.parts_each = 6;
+    r.run(20.0);  // to find out
+    r.latest_status_s = 0.0;
+    r.complete = 0;
+    for (int second = 0; second < 60; ++second) {
+      r.add(2 * second, 2 * second + 2);  // and the scans go on
+      r.run(1.0);
+    }
+    EXPECT_LE(r.out.missing(), 4U) << packets_per_s;
+    EXPECT_LT(r.latest_status_s, 0.8) << packets_per_s;
+    EXPECT_GT(r.complete, packets_per_s > 50.0 ? 180 : 30) << packets_per_s;
+  }
+}
+
+TEST(Outbox, NoPicturesWhileScansWaitAfterAGap) {
+  Radio r;
+  r.packets_per_s = 50.0;
+  r.parts_each = 6;
+  r.run(5.0);
+  r.up = false;
+  r.add(0, 60);
+  r.run(20.0);
+  r.up = true;
+  r.order.clear();
+  r.run(1.5);
+  int scans = 0;
+  for (const std::string& packet : r.order) {
+    if (packet[0] == 'p') break;
+    ++scans;
+  }
+  EXPECT_GE(scans, 40);
 }

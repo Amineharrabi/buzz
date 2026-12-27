@@ -18,9 +18,11 @@ from eval.coverage import explored
 from eval.dock_report import LANDS_BESIDE, DockResult, dock_failures, dock_line, judge_dock, judge_rate, read_track, save
 from eval.flight_report import Home, detection_delay, judge, read_truth
 from eval.goals import pick_goal, to_drone_frame
+from eval.heat_report import judge_heat
 from eval.hover_report import load_bumps, load_run
 from eval.map_picture import draw
 from eval.map_report import judge_map, levels_visited
+from eval.phone_report import judge_phone
 from sim.person.mover import walk_config
 from sim.person.route import NoWay
 from sim.person.walk import Walk
@@ -261,6 +263,17 @@ def judge_station(folder: Path, meta: Path) -> tuple[list[str], list[str]]:
     return lines, failures
 
 
+def heat_line(folder: Path, meta: Path) -> list[str]:
+    """How good the "Heat signature here" markers were. Not a failure: how many there should be depends on where the drone got to."""
+    file = folder / "markers.json"
+    if not file.exists():
+        return []
+    markers = json.loads(file.read_text(encoding="utf-8"))
+    heat = judge_heat(load_scene(meta), [m["at"] for m in markers if m["kind"] == "heat"])
+    return [f"heat: {heat.found} of {heat.things} warm things in the building marked, {heat.wrong} markers in the wrong place, {heat.twice} doubled; "
+            f"{sum(m['kind'] == 'open_space' for m in markers)} open spaces"]
+
+
 def judge_radio(folder: Path, config: Config) -> tuple[list[str], list[str]]:
     """What the radio did, and whether the station ended up with the map it would have drawn without dropouts. Returns report lines and failures."""
     try:
@@ -345,6 +358,11 @@ def judge_flight(folder: Path, meta: Path | None) -> dict[str, Any]:
         lines += [f"{report}, computer up to {slower:.1f} times slower than idle" if slower else report, *over]
         if meta and (config["go"] or config.get("scout")):
             for told, wrong in (judge_station(folder, meta), judge_radio(folder, config)):
+                failures += wrong
+                lines += [*told, *wrong]
+            lines += heat_line(folder, meta)
+            if config.get("phone"):
+                told, wrong = judge_phone(folder, config["phone"])
                 failures += wrong
                 lines += [*told, *wrong]
     return {"passed": not failures, "lines": lines, "overloaded": overload(folder, config, slower)}

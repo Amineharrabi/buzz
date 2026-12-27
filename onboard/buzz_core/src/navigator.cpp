@@ -132,7 +132,9 @@ void Navigator::head_home(HomeCause cause, std::string_view why) {
   homing_ = true;
   map_.allow_squeezing(true);
   if (goal_result_ == GoalResult::kActive) goal_result_ = GoalResult::kInterrupted;
-  if (phase_ != NavPhase::kHolding && phase_ != NavPhase::kBackingOut) go_home_now();  // otherwise it goes home after that
+  // Turning round between the guides of the dock would drag the drone over them. So first out of there, which takes about 3 s.
+  const bool leaving_dock = phase_ == NavPhase::kClimbing && config_.dock_height_m > 0.0;
+  if (phase_ != NavPhase::kHolding && phase_ != NavPhase::kBackingOut && !leaving_dock) go_home_now();  // otherwise it goes home after that
 }
 
 bool Navigator::resume() {
@@ -597,7 +599,8 @@ void Navigator::step_climb(double dt) {
     land_because("the position ran away during takeoff");
   } else if (climb_height_ >= rise && left_dock_m_ >= most && norm(state_.position - wanted) < 0.08) {
     climbed_ = true;
-    enter(NavPhase::kIdle);
+    if (homing_) go_home_now();
+    else enter(NavPhase::kIdle);
   } else if (in_phase() > config_.climb_timeout_s) {
     land_because("climb timed out");
   }

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0e1214">
+  <title>Buzz</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/main.js"></script>
+</head>
+<body>
+  <main id="app">
+    <button id="video" type="button" aria-label="Camera. Tap to enlarge">
+      <canvas id="picture" width="4" height="3" hidden></canvas>
+      <span id="picture-note">No picture yet</span>
+    </button>
+    <button id="kind" type="button"></button>
+    <section id="facts">
+      <h1 id="mission" role="status">Connecting</h1>
+      <p id="why"></p>
+      <div id="battery" hidden>
+        <div id="cell"><div id="charge"></div></div>
+        <strong id="percent"></strong>
+        <span id="left"></span>
+      </div>
+    </section>
+    <section id="map" aria-label="Floor plan">
+      <canvas id="plan"></canvas>
+      <div id="alarm" role="alert" hidden><strong></strong><span></span></div>
+      <nav id="storeys" aria-label="Storey"></nav>
+      <button id="centre" type="button" hidden>Show all</button>
+      <div id="stop" hidden><h2></h2><p></p></div>
+    </section>
+    <footer id="orders">
+      <button id="launch" type="button"><b>LAUNCH</b><small></small></button>
+      <button id="scout" type="button"><b>SCOUT</b><small></small></button>
+      <button id="peek" type="button"><b>PEEK</b><small></small></button>
+      <button id="recall" type="button"><b>RECALL</b><small></small></button>
+    </footer>
+  </main>
+</body>
+</html>

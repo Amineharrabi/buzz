@@ -951,6 +951,19 @@ TEST(Navigator, LeavesTheChestBeforeTheBatteryMakesItLand) {
   }
 }
 
+TEST(Navigator, RecalledWhileItLeavesTheDockItFirstGetsClearOfIt) {
+  WithOperator s("launch; hold 500");
+  ASSERT_TRUE(s.run([&] { return s.nav.phase() == NavPhase::kClimbing; }, 20));
+  const Vec3 seat = s.state.position;
+  s.run([] { return false; }, 0.5);
+  ASSERT_TRUE(s.nav.go_home());
+  EXPECT_EQ(s.nav.home_cause(), HomeCause::kAsked);  // the operator sees at once that it was understood
+  ASSERT_TRUE(s.run([&] { return s.nav.phase() != NavPhase::kClimbing; }, 10));
+  EXPECT_GT(norm_xy(s.state.position - seat), 0.6);
+  EXPECT_FALSE(s.was_in(NavPhase::kIdle));
+  EXPECT_TRUE(s.run([&] { return s.nav.docked(); }, 60));
+}
+
 TEST(Navigator, LeavesTheChestBeforeItLandsOnRequest) {
   WithOperator s("launch; go 1.5 0 0; hold 1; home");
   ASSERT_TRUE(docks_until(s, 0.3));

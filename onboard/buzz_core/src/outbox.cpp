@@ -38,6 +38,7 @@ bool Outbox::on_have(double now_s, const Have& have) {
   }
   while (first_ < scans_.size() && scans_[first_].confirmed) ++first_;
   adapt(confirmed_ - before);
+  picture_arrived(have.picture, now_s);
   return true;
 }
 
@@ -109,6 +110,7 @@ void Outbox::expire(double now_s) {
 
 const std::string* Outbox::next_packet(double now_s) {
   expire(now_s);
+  give_up_picture(now_s);
   if (status_) {
     sending_ = std::move(*status_);
     status_.reset();
@@ -127,11 +129,52 @@ const std::string* Outbox::next_packet(double now_s) {
     full_ = full_ || chosen != nullptr || scans_.back().times == 0;
     return nullptr;
   }
-  if (chosen == nullptr) return nullptr;
+  if (chosen == nullptr) return next_part(now_s);
   chosen->sent_s = now_s;
   chosen->order = ++sends_;
   ++chosen->times;
   return &chosen->packet;
+}
+
+bool Outbox::wants_picture(double now_s) const {
+  return station_near(now_s) && !picture_open_ && now_s >= next_part_s_ && confirmed_ + static_cast<std::size_t>(window_) >= scans_.size();
+}
+
+void Outbox::set_picture(std::uint32_t number, std::vector<std::string> packets, double now_s) {
+  double size = 0.0;
+  for (const std::string& packet : packets) size += static_cast<double>(packet.size());
+  parts_ = std::move(packets);
+  parts_sent_ = 0;
+  picture_ = number;
+  picture_open_ = !parts_.empty();
+  picture_due_s_ = now_s + size / picture_rate_ + std::max(trip_s_, 0.0) + config_.picture_spare_s;
+}
+
+// One after the other, with pauses. Nobody else is waiting when this is called.
+const std::string* Outbox::next_part(double now_s) {
+  if (!picture_open_ || parts_sent_ == parts_.size() || now_s < next_part_s_) return nullptr;
+  const std::string& part = parts_[parts_sent_++];
+  next_part_s_ = now_s + static_cast<double>(part.size()) / picture_rate_;
+  return &part;
+}
+
+void Outbox::picture_arrived(std::uint32_t number, double now_s) {
+  if (given_up_ != 0 && number == given_up_) {
+    picture_rate_ = std::max(config_.least_picture_rate, picture_rate_ * config_.picture_shrink);
+    given_up_ = 0;
+  }
+  if (!picture_open_ || number != picture_ || parts_sent_ < parts_.size()) return;
+  picture_open_ = false;
+  if (now_s < picture_due_s_) picture_rate_ = std::min(config_.most_picture_rate, picture_rate_ * config_.picture_growth);
+}
+
+// Late or lost, nobody knows yet. If scans had to go first, that is no reason to slow down.
+void Outbox::give_up_picture(double now_s) {
+  if (!picture_open_ || now_s < picture_due_s_) return;
+  picture_open_ = false;
+  if (parts_sent_ < parts_.size()) return;
+  given_up_ = picture_;
+  picture_rate_ = std::max(config_.least_picture_rate, picture_rate_ * config_.picture_loss);
 }
 
 }  // namespace buzz

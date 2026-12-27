@@ -18,6 +18,7 @@ import numpy as np
 
 from eval.coverage import explored
 from eval.dock_report import CATCH_UP_S, LANDS_BESIDE, LEAST_DOCKED, LOST, LOST_M, MET, MET_M, NEVER_NEAR, NOBODY_WALKED, DockResult, Track, hurt, judge_dock, landed_beside, not_met, proves_meeting
+from eval.heat_report import judge_heat
 from eval.same_map import cells_different, draw
 from sim.airframes.spec import load
 from sim.fastsim.mission import FAULTS, Mission, Plan
@@ -25,6 +26,7 @@ from sim.fastsim.together import Together, mission
 from sim.person.route import NoWay
 from sim.person.walk import SCRIPTS
 from sim.worldgen.metadata import load_scene
+from station.phone.view import MarkerKind
 
 LEAST_RETURNED = 0.95
 LEAST_MET = 0.90      # of the missions in which the drone could have met somebody who walks
@@ -56,7 +58,8 @@ def fly(job: tuple[Path, Path, Plan]) -> dict[str, Any]:
 
 def judged(flight: Mission) -> dict[str, Any]:
     """What a mission that is over looks like to the verdict."""
-    result = flight.out.as_dict()
+    warm = [marker.at for marker in flight.watcher.markers() if marker.kind is MarkerKind.HEAT]
+    result = {**flight.out.as_dict(), "heat": judge_heat(flight.scene, warm).as_dict()}
     if not isinstance(flight, Together):
         return result
     rows, zero = np.array(flight.rows), np.zeros(len(flight.rows))
@@ -144,6 +147,9 @@ def verdict(results: list[dict[str, Any]]) -> dict[str, Any]:
     lines += [f"building {r['world']}, {r['plan']['fault']}: turned back {r['obeyed_s']} s after RECALL" for r in results if not recall_worked(r)]
     heard = [r["recall_s"] for r in results if r["recall_s"] >= 0]
     lines += [f"RECALL reached the drone after {sorted(heard)[len(heard) // 2]} s in half of the cases, after {max(heard)} s at worst"] if heard else []
+    warm = [r["heat"] for r in results if "heat" in r]
+    lines += [f"heat markers: {sum(h['found'] for h in warm)} of {sum(h['things'] for h in warm)} warm things marked, {sum(h['wrong'] for h in warm)} markers in the wrong place, "
+              f"{sum(h['twice'] for h in warm)} doubled"] if warm else []
     lines += [f"building {r['world']}, {r['plan']['fault']}: ended ({r['cause']}) before the fault was due" for r in results if r["plan"]["fault"] and r["fault_s"] < 0]
     overcome, more = dropouts_overcome(results)
     always = overcome and everything["reserve_kept"] == everything["missions"] and all(map(recall_worked, results)) and all(map_complete(r) for r in results if came_home(r))

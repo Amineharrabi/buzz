@@ -14,6 +14,7 @@ import numpy as np
 
 from sim.worldgen.building import Builder, LayoutError
 from sim.worldgen.gazebo import meshes, world_sdf, write_textures
+from sim.worldgen.heat import place_heat
 from sim.worldgen.mesh import MATERIAL_FILE
 from sim.worldgen.metadata import to_dict
 from sim.worldgen.params import WorldParams, sample
@@ -39,11 +40,13 @@ def make_world(params: WorldParams) -> World:
     """Draw layouts until the drone can reach enough of one. Same settings, same result."""
     for attempt in range(ATTEMPTS):
         try:
-            scene = Builder(params, attempt).build()
+            builder = Builder(params, attempt)
+            scene = builder.build()
         except LayoutError:
             continue
         result = reach(scene)
         if result.share >= MIN_REACH and min(result.per_level) >= MIN_LEVEL_REACH:
+            place_heat(scene, builder.plans, result)  # only now, so that it has no say in which layout is taken
             return World(scene, params, result, attempt)
     raise LayoutError(f"seed {params.seed}: no usable building in {ATTEMPTS} attempts")
 

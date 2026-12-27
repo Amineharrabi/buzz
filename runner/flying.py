@@ -19,7 +19,10 @@ from runner.host import ROOT, RUNS, child_env, compose, has_gpu, run, world_name
 from runner.turns import Turns
 
 FROZEN_S = 12.0        # simulator truth is written 50 times a second, so this much silence means it has stopped
-START_LIMIT_S = 75.0   # time to reach the first hover
+START_LIMIT_S = 75.0   # time to get into the air
+PHONE_OVER_S = 10.0    # the page still shows the landing
+PATIENCE_S = 1800.0    # the same if somebody with a phone decides when to start
+PHONE_AT = "127.0.0.1:8443"  # for the scripted phone, which sits in the station's own container
 MAX_ATTEMPTS = 3       # a frozen simulator or an overloaded computer says nothing about the drone, so the flight is repeated
 WORN = ("--profile", "operator")  # of the sensors on the operator's chest, in compose.yaml
 
@@ -70,6 +73,8 @@ class Flight:
     operator_start_s: float = 60.0  # they set off at this simulator time. The drone is in the air by then
     expect_dock: bool = True   # False without a radio or cameras: then the drone cannot dock, and has to land clear of the operator where it last knew them
     must_meet: bool = False    # this flight is there to show that the drone meets somebody who walks. Without that it has proven nothing
+    phone: tuple[str, ...] = ()  # what a scripted phone does, see eval/phone_client.py. The station then waits for its buttons instead of launching by itself
+    phone_at: str = ""         # host:port on this computer for a real phone in somebody's hand
     home_cause: str = ""       # the reason to come home that this test is about, empty if any will do
     expect_home: bool = True   # False if the drone may land where it is
     truth: bool = False        # with cameras, but steering by simulator truth. For recordings only
@@ -104,7 +109,7 @@ class Containers:
         self.env = {"BUZZ_PACE": str(flight.pace), "BUZZ_CAMERAS": "1" if flight.cameras else "0", "BUZZ_STEP_S": str(flight.step_s), "BUZZ_RECORD": "1",
                     "BUZZ_STATION_ARGS": " ".join(self._station_args()), "BUZZ_RADIO_ARGS": " ".join(flight.radio.args()),
                     "BUZZ_OPERATOR": flight.operator, "BUZZ_OPERATOR_SEED": str(flight.operator_seed), "BUZZ_OPERATOR_START_S": str(flight.operator_start_s),
-                    "BUZZ_AIRFRAME": flight.airframe, "BUZZ_WORLD": world, "BUZZ_RUN_HOST_DIR": str(folder)}
+                    "BUZZ_PHONE_AT": flight.phone_at or "127.0.0.1:0", "BUZZ_AIRFRAME": flight.airframe, "BUZZ_WORLD": world, "BUZZ_RUN_HOST_DIR": str(folder)}
 
     def compose(self, *args: str) -> list[str]:
         # Always with the same files: compose recreates the simulator if its settings seem to have changed.
@@ -120,7 +125,9 @@ class Containers:
 
     def _station_args(self) -> list[str]:
         flight = self.flight
-        args = [*(["--scout"] if flight.scout else []), *(["--chest", "5700", "--dock-height", str(self.dock_height_m)] if flight.operator else [])]
+        by_hand = bool(flight.phone or flight.phone_at)
+        args = [*(["--phone", flight.phone_at or PHONE_AT, "--identity", "/run_out/identity" if flight.phone else "/identity"] if by_hand else []),
+                *(["--scout"] if flight.scout and not by_hand else []), *(["--chest", "5700", "--dock-height", str(self.dock_height_m)] if flight.operator else [])]
         return args + (["--recall-after", str(flight.recall_after_s)] if flight.recall_after_s is not None else [])
 
     def cut_link(self, cut: bool = True) -> None:
@@ -148,6 +155,14 @@ class Containers:
         started = run(self.compose("up", "-d", "--no-deps", "--no-recreate", "relay", "station", *worn), self.env, timeout=120)
         if started.returncode != 0:
             raise RuntimeError(started.stderr[-1500:])
+
+    def start_phone(self) -> subprocess.Popen[str] | None:
+        """It ends by itself when the station does."""
+        if not self.flight.phone:
+            return None
+        args = self.compose("exec", "-T", "station", "python3", "-m", "eval.phone_client", "/run_out", *self.flight.phone)
+        with (self.folder / "phone.log").open("w", encoding="utf-8") as log:
+            return subprocess.Popen(args, cwd=ROOT, env=child_env(self.env), stdout=log, stderr=subprocess.STDOUT, text=True)
 
     def finish_map(self) -> None:
         """The station saves its map when it is told to stop."""
@@ -237,14 +252,19 @@ def _follow(containers: Containers, onboard: subprocess.Popen[str], aloft: Calla
     simulator = Progress(folder / "truth.csv")
     events = folder / "events.jsonl"
 
-    def hovering() -> bool:
-        return onboard.poll() is not None or (events.exists() and '"idle"' in events.read_text(encoding="utf-8"))
+    def reached(*phases: str) -> bool:
+        text = events.read_text(encoding="utf-8") if events.exists() else ""
+        return onboard.poll() is not None or any(f'"phase":"{phase}"' in text for phase in phases)
+
+    def up() -> bool:
+        """Called back during takeoff, it turns round without ever hovering."""
+        return reached("idle", "returning", "following")
 
     def landed() -> bool:
         """The onboard software goes on for a while after that, to send what the station does not have yet."""
-        return onboard.poll() is not None or (events.exists() and any(f'"phase":"{end}"' in events.read_text(encoding="utf-8") for end in ("done", "aborted")))
+        return reached("done", "aborted")
 
-    state = _wait(hovering, simulator, START_LIMIT_S, flight.pace)
+    state = _wait(up, simulator, PATIENCE_S if flight.phone_at else START_LIMIT_S, flight.pace)
     if state != "done":
         return state
     aloft()
@@ -312,6 +332,7 @@ def _attempt(flight: Flight, aloft: Callable[[], None]) -> tuple[Path, str]:
     try:
         containers.start_simulator()
         onboard = containers.start_onboard(plan["mission"])
+        phone = containers.start_phone()
         try:
             state = _follow(containers, onboard, aloft)
             if state == "frozen":
@@ -319,6 +340,8 @@ def _attempt(flight: Flight, aloft: Callable[[], None]) -> tuple[Path, str]:
         finally:
             if onboard.poll() is None:
                 onboard.kill()
+        if phone:
+            _wait(lambda: phone.poll() is not None, Progress(folder / "truth.csv"), PHONE_OVER_S, flight.pace)
         time.sleep(1)  # let the recorder write its last lines
         containers.finish_map()
     finally:
@@ -452,8 +475,15 @@ TEST_GROUPS: dict[str, list[Flight]] = {
              # The station gives the first goal at about 17 s, so the drone turns back at 77 s. The operator walks from 80 to 91 s, towards it and past it.
              Flight("dock-walking", cameras=True, world=12, scout=True, operator="follow", operator_start_s=80.0, recall_after_s=60.0, home_cause="asked", must_meet=True),
              # These have long stopped somewhere else when the drone comes home, one in the building and one down the street.
-             Flight("dock-follow", cameras=True, world=4, scout=True, operator="follow", recall_after_s=60.0, home_cause="asked"),
+             # Building 4 is so much work to draw that vision falls behind if a second flight runs beside this one.
+             Flight("dock-follow", cameras=True, world=4, scout=True, operator="follow", recall_after_s=60.0, home_cause="asked", alone=True),
              Flight("dock-leave", cameras=True, world=8, scout=True, operator="leave", recall_after_s=60.0, home_cause="asked"),
              Flight("dock-link", cameras=True, world=10, scout=True, operator="follow", link_lost_after_s=60.0, home_cause="link_lost", expect_dock=False)],
+    # Somebody looks at the pictures all the time, so the first one also shows what they cost the drone.
+    "phone": [Flight("phone-buttons", cameras=True, world=0, scout=True, operator="stand", home_cause="asked", alone=True,
+                     phone=("launch", "wait 10", "scout", "wait 25", "thermal", "wait 20", "camera", "wait 10", "recall")),
+              Flight("phone-peek", cameras=True, world=8, scout=True, operator="stand", home_cause="asked", phone=("thermal", "peek")),
+              # Called back while it is still lifting out of the dock.
+              Flight("phone-recall", cameras=True, world=3, scout=True, operator="stand", home_cause="asked", phone=("launch", "wait 10", "recall"))],
     "up": [Flight(f"go-{seed:02d}-up1", cameras=True, world=seed, go=True, radio=EVERYWHERE, level=1) for seed in UPSTAIRS_SEEDS],
 }

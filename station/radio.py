@@ -17,6 +17,7 @@ from google.protobuf.message import DecodeError
 
 from station.commander import Kind, Request
 from station.link import fill
+from station.pictures import DroneClock, Pictures
 
 URGENT = (Kind.GO_HOME, Kind.LAND)  # these are worth repeating even while the drone cannot be heard
 
@@ -40,6 +41,9 @@ class RadioEnd:
         self.newest_s = -math.inf        # when it came
         self.next = 0                    # every scan before this one has been handed out
         self.early: dict[int, Any] = {}  # scans that have overtaken an older one
+        self.pictures = Pictures()       # for the operator's screen
+        self.clock = DroneClock()
+        self.show = 0                    # which kind somebody is looking at, a link_pb2.Picture.Kind
         self.request: Request | None = None
         self.operator: Any = None        # a link_pb2.Operator, or nothing while nobody knows where they are
         self.urgent_operator = False     # the drone is on its way to them
@@ -73,9 +77,14 @@ class RadioEnd:
         if math.isfinite(self.heard_s):
             self.longest_silence_s = max(self.longest_silence_s, now_s - self.heard_s)
         self.heard_s = now_s
+        if kind in ("status", "picture"):
+            self.clock.heard(getattr(message, kind).time_s, now_s)
         if kind == "status":
             if self.newest is None or message.status.time_s >= self.newest.time_s:  # packets overtake each other
                 self.newest, self.newest_s = message.status, now_s
+            return []
+        if kind == "picture":
+            self.unconfirmed |= self.pictures.take(message.picture)
             return []
         return self._in_order(message.scan)
 
@@ -85,6 +94,8 @@ class RadioEnd:
             self.earlier.add(self.drone)
         self.drone, self.newest, self.newest_s = drone, None, -math.inf
         self.next, self.early = 0, {}
+        self.pictures.start_over()
+        self.clock = DroneClock()
 
     def _in_order(self, scan: Any) -> list[Any]:
         self.unconfirmed = True  # also if it is an old one: then the confirmation got lost
@@ -126,5 +137,7 @@ class RadioEnd:
             out.operator.CopyFrom(self.operator)
         out.have.station, out.have.drone, out.have.next = self.own_start, self.drone, self.next
         out.have.beyond = sum(1 << (seq - self.next - 1) for seq in self.early if seq - self.next - 1 < 64)
+        out.have.picture = self.pictures.newest.number if self.pictures.newest else 0
+        out.show = self.show
         self.sent_s, self.unconfirmed = now_s, False
         return bytes(out.SerializeToString())

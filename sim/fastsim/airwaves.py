@@ -26,6 +26,7 @@ class Airwaves:
     def __init__(self, scene: Scene | None, station_at: np.ndarray, rng: np.random.Generator, channel: ChannelConfig | None = None) -> None:
         self.relay = Relay(Radio(scene, RadioConfig(), rng) if scene else None, station_at, channel or ChannelConfig(), rng)
         self.outbox, self.end = Outbox(DRONE), RadioEnd(STATION)
+        self.show = 0             # what the drone has been asked for pictures of, a link_pb2.Picture.Kind
         self.cut = False          # nothing gets through any more
         self.taken: list[link_pb2.Scan] = []  # by the drone
         self.silent_s = 0.0       # without a word from the drone, all gaps together
@@ -63,7 +64,8 @@ class Airwaves:
         for packet in relay.up.arrived(now, relay.loss):
             message = link_pb2.ToDrone.FromString(packet)
             have = message.have
-            self.outbox.on_have(now, have.next, have.beyond, have.station, have.drone)
+            self.outbox.on_have(now, have.next, have.beyond, have.station, have.drone, have.picture)
+            self.show = message.show
             hear(_request(message.request) if message.HasField("request") else None, message.operator if message.HasField("operator") else None)
         return ready
 
