@@ -129,8 +129,9 @@ void MapMatcher::drift_since(const Vec3& origin, Trust trust) {
   const double far = last_ ? norm(origin - *last_) + kHovering : 0.0;
   last_ = origin;
   since_lost_m_ = trust == Trust::kLost ? 0.0 : since_lost_m_ + far;
-  spread_[0][0] += model.level * model.level * far / 2;
-  spread_[1][1] += model.level * model.level * far / 2;
+  const double level = model.level * (trust == Trust::kLost ? 1.0 : config_.vision_drift);
+  spread_[0][0] += level * level * far / 2;
+  spread_[1][1] += level * level * far / 2;
   spread_[2][2] += model.height * model.height * far;
   spread_[3][3] += model.turn * model.turn * far;
 }

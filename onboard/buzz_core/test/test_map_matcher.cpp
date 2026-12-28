@@ -123,6 +123,31 @@ TEST(MapMatcher, LeavesAGoodPositionAlone) {
   }
 }
 
+// Vision is right, but somebody has pushed a cupboard aside since the drone saw it. Returns how far the map pulls the drone along with it
+// within so many pictures.
+double pulled_away_by_something_moved(int pictures, const buzz::MatcherConfig& config) {
+  auto boxes = buzz::testing::two_rooms();
+  boxes.push_back({{-2.6, -2.9, 0.0}, {-1.2, -0.6, 2.4}});
+  const VoxelMap map = seen(boxes, {{-2.0, 1.5, 1.2}, {-0.6, 0.6, 1.2}});
+  boxes.back().low.y += 0.2;
+  boxes.back().high.y += 0.2;
+  MapMatcher matcher(config);
+  Vec3 eye{-2.8, 1.4, 1.2};
+  for (int i = 0; i < pictures; ++i) {
+    eye.x += 0.05;
+    matcher.match(map, eye, look(boxes, eye, -1.57, {}), Trust::kShaky);
+  }
+  return error_at(matcher.fix(), {}, eye);
+}
+
+// Flying past it, for a metre. If the drone goes on looking it does come along in the end, because it cannot tell which of the two is right.
+TEST(MapMatcher, IsNotPulledAwayFromAWorkingVisionInPassing) {
+  buzz::MatcherConfig all_drift;
+  all_drift.vision_drift = 1.0;
+  EXPECT_LT(pulled_away_by_something_moved(20, {}), 0.05);
+  EXPECT_GT(pulled_away_by_something_moved(20, all_drift), 0.15);
+}
+
 TEST(MapMatcher, SaysNothingAboutTheDirectionAlongABareCorridor) {
   const std::vector<Box> corridor{{{-20, -1, -0.2}, {20, 1, 0}}, {{-20, -1, 2.6}, {20, 1, 2.8}}, {{-20, -1.2, 0}, {20, -1, 2.6}}, {{-20, 1, 0}, {20, 1.2, 2.6}}};
   const VoxelMap map = seen(corridor, {{-6, 0, 1.2}, {-3, 0, 1.2}, {0, 0, 1.2}, {3, 0, 1.2}, {6, 0, 1.2}});

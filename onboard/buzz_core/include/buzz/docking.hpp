@@ -4,6 +4,7 @@
 // Everything is in one frame, that of the state it is given.
 #pragma once
 
+#include <deque>
 #include <limits>
 #include <optional>
 #include <string_view>
@@ -30,7 +31,7 @@ enum class DockPhase {
   kApproach,  // to the waiting point in front of the operator
   kSearch,    // look for the markers
   kAlign,     // closer on the line straight out from the chest, with a stop half way
-  kAbove,     // over the ledge, waiting for a steady moment
+  kAbove,     // over the ledge, waiting for a moment from which it lands right
   kDown,
   kDocked,    // sits. The motors have to stop
   kBackOff,   // straight away from the chest, then try again
@@ -50,7 +51,7 @@ struct DockConfig {
                                    // markers better, and the last bit is shorter
   double stand_off_m{0.015};       // above the ledge it begins this much further out than the dock. Closer, the wall of air in front of the chest
                                    // begins, and there is less room for a gust
-  double creep_speed{0.005};       // and comes in this slowly while it waits for a steady moment, m/s
+  double creep_speed{0.005};       // and comes in this slowly while it waits for the right moment, m/s
   double aim_out_m{0.002};         // it comes down this much in front of the seat: there is a guide in front, but none towards the chest
   double guide_top_m{0.025};       // below this height over the dock the drone is between the guides of the ledge
   double guide_room_m{0.055};      // if it is this close to the middle
@@ -85,14 +86,19 @@ struct DockConfig {
   double align_sigma_m{0.04};      // it comes closer only while the place of the dock is known this well
   double ledge_m{0.13};            // from here on the drone is over the guides, and the place has to be known as well as for going down
   // Going down.
-  double go_error_m{0.011};        // expected error at the top of the guides, which catch the drone within 2.5 cm on all four sides
+  double go_error_m{0.008};        // it goes when it will be this close to where it aims, at the top of the guides. They catch it within 2.5 cm on all
+                                   // four sides
   double go_sigma_m{0.006};        // the place of the dock has to be known this well in the newest picture. With good ones it is 2 to 3 mm. What the
                                    // operator will do until the touchdown is not in it: that never gets better, so waiting for it would not end
-  double go_speed{0.06};           // relative to the dock, level
   double go_height_m{0.012};       // off the height above the ledge
-  double steady_s{0.15};           // all this for so long without a break
-  double guide_s{0.2};             // from the decision until it is between the guides
   double drift_memory_s{0.3};      // (assumed) its own small movements keep going the same way for so long
+  // Where it will be over the dock 0.2 s from now, once it is between the guides: the way it moved since swing_s ago times swing_lately, less the way
+  // since twice as long ago times swing_before, and swing_to_setpoint of the way to its setpoint. Its own speed is no help, that is off by 6 cm/s here
+  // while it swings at 10. From 156 flights in the full simulator (docs/decisions.md D83)
+  double swing_s{0.12};
+  double swing_lately{1.63};
+  double swing_before{0.49};
+  double swing_to_setpoint{0.24};
   double off_ledge_m{0.03};        // on the way down it turns back only if it will miss by more than this
   double no_return_m{0.03};        // and below this height not at all: it would hit the guides, and the motors stop sooner on the ledge
   double touch_m{0.004};           // this close to its place it sits
@@ -178,8 +184,11 @@ class Docking {
   bool walks_on() const;
   std::string_view danger() const;
   Vec3 error_after(double seconds) const;
+  void remember_offset();
+  Vec3 offset_before(double seconds) const;
+  std::optional<Vec3> swings_to() const;
   bool on_line(double out, double factor) const;
-  bool steady_above() const;
+  bool lands_right() const;
   void begin_try();
   void back_off(std::string_view reason, double to_m);
   void step_approach(double dt);
@@ -220,6 +229,7 @@ class Docking {
   bool closing_{false};        // past the stop half way
   double steady_since_{-1.0};
   double sinking_s_{0.0};      // when it last went down
+  std::deque<std::pair<double, Vec3>> been_{};  // where it was over the dock in the last moments, and when
   double ready_since_{-1.0};
   double wait_m_{0.0};         // how far out it waits this time
   double back_to_m_{0.0};

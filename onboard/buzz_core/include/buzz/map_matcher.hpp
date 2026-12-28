@@ -33,6 +33,9 @@ struct MatcherConfig {
   double point_sigma_m{0.05};
   double points_per_fact{20.0};  // neighbouring points err together, so this many count as one
   int least_matches{60};
+  // While vision works, only this share of its usual drift is allowed for. With all of it, the map pulled the drone away from a position that was
+  // right (docs/decisions.md D82).
+  double vision_drift{0.5};
   // When vision comes back after it was lost, the position can jump within a second. If so few of the points that should
   // lie on a known wall do so, the drone looks for itself this far around, and believes it if so many more fit.
   // Floors and ceilings do not count: they always fit after a jump sideways. It only looks within the first metres after

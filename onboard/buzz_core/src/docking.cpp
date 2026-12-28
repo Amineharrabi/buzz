@@ -266,6 +266,36 @@ Vec3 Docking::error_after(double seconds) const {
   return to_dock(estimate_.at(now_ + seconds), then);
 }
 
+// Keeps a little more than swings_to() looks back on.
+void Docking::remember_offset() {
+  if (!near()) {
+    been_.clear();
+    return;
+  }
+  been_.emplace_back(now_, offset());
+  while (been_.size() > 2 && been_[1].first <= now_ - 2.0 * config_.swing_s) been_.pop_front();
+}
+
+Vec3 Docking::offset_before(double seconds) const {
+  const double when = now_ - seconds;
+  for (std::size_t i = been_.size() - 1; i > 0; --i) {
+    const auto& [t0, from] = been_[i - 1];
+    const auto& [t1, to] = been_[i];
+    if (t0 <= when) return from + scaled(to - from, std::clamp((when - t0) / std::max(1e-6, t1 - t0), 0.0, 1.0));
+  }
+  return been_.front().second;
+}
+
+// Where it will be over the dock once it is between the guides, by the way it has just been moving and its setpoint. Nothing until it has watched for
+// long enough.
+std::optional<Vec3> Docking::swings_to() const {
+  if (been_.empty() || now_ - been_.front().first < 2.0 * config_.swing_s) return std::nullopt;
+  const Vec3 at = offset();
+  const Vec3 lately = scaled(at - offset_before(config_.swing_s), config_.swing_lately);
+  const Vec3 before = scaled(at - offset_before(2.0 * config_.swing_s), config_.swing_before);
+  return at + lately - before + scaled(wanted() - at, config_.swing_to_setpoint);
+}
+
 bool Docking::on_line(double out, double factor) const {
   const Vec3 at = offset();
   const double allowed = factor * (config_.funnel_m + config_.funnel_slope * std::max(0.0, out));
@@ -320,10 +350,11 @@ void Docking::step_align(double dt) {
   else if (in_phase() > config_.align_s) back_off("did not get onto the line", config_.hold_m);
 }
 
-bool Docking::steady_above() const {
-  const Vec3 then = error_after(config_.guide_s) - Vec3{config_.aim_out_m, 0.0, 0.0}, slip = state_.velocity - dock_.velocity;
-  return sees_dock() && norm_xy(then) < config_.go_error_m && estimate_.sigma_m() < config_.go_sigma_m &&
-         norm_xy(slip) < config_.go_speed && std::abs(offset().z - config_.above_m) < config_.go_height_m;
+// If it goes down now, it comes down in the middle.
+bool Docking::lands_right() const {
+  const auto swing = swings_to();
+  return sees_dock() && swing && norm_xy(*swing - Vec3{config_.aim_out_m, 0.0, 0.0}) < config_.go_error_m && estimate_.sigma_m() < config_.go_sigma_m &&
+         std::abs(offset().z - config_.above_m) < config_.go_height_m;
 }
 
 // Without a marker in the picture it moves outwards, where the cameras see more of the board. Otherwise it creeps in: sway and drift often
@@ -334,13 +365,11 @@ void Docking::step_above(double dt) {
   up_ = std::max(config_.above_m, up_ - config_.near_speed * dt);
   const Vec3 spot{out_, 0.0, up_};
   go_near(dt, spot, {});
-  if (!steady_above()) steady_since_ = -1.0;
-  else if (steady_since_ < 0.0) steady_since_ = now_;
-  if (steady_since_ >= 0.0 && now_ - steady_since_ >= config_.steady_s) {
+  if (lands_right()) {
     sinking_s_ = now_;
     enter(DockPhase::kDown);
   } else if (in_phase() > config_.above_s) {
-    back_off("not steady above the ledge", config_.hold_m);
+    back_off("no good moment above the ledge", config_.hold_m);
   }
 }
 
@@ -402,6 +431,7 @@ DockCommand Docking::update(const VehicleState& state, Trust trust) {
     breaks_ = estimate_.breaks();
     rest_ = dock_.position;
   }
+  remember_offset();
   if (near()) {
     watch_rest(dt);
     feel_push(dt);

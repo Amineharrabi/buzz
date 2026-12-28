@@ -48,12 +48,13 @@ How well all this works, with numbers for darkness, dust, a failing radio and a 
 
 ## What does not work yet
 
-- **`dock-follow` often fails.** The operator walks away through a dusty building while the drone explores. In 2 of the last 3 flights 94 and 98% of the walls were within 15 cm, in the third only 69%, and 90% are asked for
-  ([why](docs/decisions.md)). In the dust the drone also loses sight of the dock, and once it gave up after six tries.
-- **Two more of the 33 test flights fail now and then:** `darkness` by its map, and `dock-stand` by coming down 26 mm beside the middle of the seat instead of 20.
+- **`dock-follow` still fails more often than not.** The operator walks away through a dusty building while the drone explores. It passed in 2 of the last 10 flights. The map asks for 90% of the walls within 15 cm and got them in 5 of the 10, because the
+  heading is off by about 3°. In the dust the drone also loses sight of the dock, and three times it gave up docking.
+- **Other test flights fail now and then.** In the last full round 32 of 33 passed, in the one before 27. Mostly it is something small, like stopping 36 cm from a goal, or coming down 20 mm off the middle of the dock.
+- **The height can slip.** Vision alone keeps it. In 1 of 10 flights over several storeys the height was off by more than 40 cm after 5 s of bad sight, and in dust that can put a whole storey in the wrong place on the map.
 - **Glass.** The depth camera does not see it. In one of 5 flights through building 17, in clean air, the drone leaned on a pane for 5 s and then brushed a wall.
 - **Thick dust.** The drone explores little in it, and once touched a pane of glass.
-- **It may touch the operator.** If they step forward while the drone hovers right above the dock, its guards touch the board on their chest. The blade tips are fast enough to cut (see
+- **It may touch the operator.** It does not make way for somebody who walks into it: in 4 of the last 39 flights with an operator it touched them while it was exploring, and twice that ended the flight. And if they step forward while the drone hovers right above the dock, its guards touch the board on their chest. The blade tips are fast enough to cut (see
   [docking numbers](docs/docking_numbers.md)). Nobody should try this on a person before it has worked on a dummy many times.
 - **Exploring ends where the radio does**, because the station chooses the goals.
 - **The radio link to the drone is not encrypted.** [security.md](docs/security.md) is a design. The link between phone and station is.

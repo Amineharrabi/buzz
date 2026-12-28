@@ -809,8 +809,85 @@ All 33 flights with D80 and D81: 30 passed. In the 23 of them that measure the o
 - **`dock-stand`** came down 26 mm off the middle of the seat instead of 20, and the guides put it right. That happened before as well.
 - **`darkness`** by its map, 89%. It fails like this now and then since M7: with dead cameras the drone lies on the floor, believes that it slides on, and does not notice that it has landed.
 
-## D82. The map correction can jump to a wrong place while vision is lost
-In the last `dock-follow` the position from vision was never more than 0.2 m off while its map was being bent. The error came from the drone lining itself up with its own map: within 2 s, while vision was starting again, the correction moved
+## D82. The map pulled the drone away from a position that was right
+In one `dock-follow` the position from vision was never more than 0.2 m off while its map was being bent. The error came from the drone lining itself up with its own map: within 2 s, while vision was starting again, the correction moved
 by 0.5 m to a place that fitted better and was wrong. The drone then flew 0.4 m the other way to "hold" its position, and drew the next rooms there.
 
-In 313 kept flights of 26 and 27 December the correction jumped by 0.2 m or more within a second 24 times while vision was lost. 2 of these jumps brought the drone nearer to its true place, 9 took it further away, and the others made little difference.
+Over 115 kept flights of 27 December the correction does help. On flights from a chest the drone is 0.12 m off on average, and 0.16 m without it. But it made only about half of the flights better.
+
+To see why, nine flights were recorded with everything the correction gets, and replayed 3 times for each setting, shaken by 3 mm each time. The same recording can end 0.1 or 0.5 m off, so a single replay says little. Average error of the position:
+
+| Setting | Mean | Worst |
+|---|---|---|
+| as before | 0.117 m | 0.56 m |
+| a picture only counts if half, or 70%, of it fits | 0.122, 0.118 | 0.64, 0.56 |
+| a step away from the last sure place has to fit better | 0.116 | 0.56 |
+| no search for a jump when vision comes back | 0.117 | 0.56 |
+| twice the usual drift of vision allowed for | 0.143 | 1.27 |
+| half of it | 0.094 | 0.47 |
+| a quarter of it | 0.085 | 0.36 |
+| **half of it while vision works, all of it while it is lost, as now** | **0.090** | **0.36** |
+
+So stricter rules for a good fit did not help, although that was the first idea. What helps is to believe vision more. The gentlest of the good settings was taken: while vision is lost the drone needs its map, and nothing changes there.
+A test flies past a cupboard that was pushed 20 cm aside. It pulls the drone along by 1 cm now, and by 20 cm before.
+
+In the full simulator, all 33 test flights were flown before and after, `dock-follow` and `dock-link` several times more. Average error of the position on the drone's own map:
+
+| Flight | Before | Now |
+|---|---|---|
+| `dock-follow` (4 and 5 flights) | 0.19 m | 0.06 m |
+| `dock-link` (6 and 12 flights) | 0.15 m | 0.15 m |
+| all 30 kinds of flight that can be compared | 0.063 m | 0.062 m |
+
+So it helps where the map had pulled the drone away, and changes nothing elsewhere. The heading does not depend on it: 1.55 and 1.60° in the replays.
+
+Two weaknesses are left:
+
+- **While vision is lost the map can still pull the drone away.** In `20261227-202901-dock-link` it moved the drone 0.4 m within 3 s, although the floor sensor had measured the movement to 8 cm. Of 24 such jumps in 313 kept flights 9 made the
+  position worse and 2 better. The replays could not tell the settings for this moment apart (half the drift there too: 0.094 m), so it was left as it is.
+- **`dock-follow` is now spoiled by the heading**, 3.3° off on average, and not by the position any more. Its map is right for 88 to 94% of the walls, and 90% are asked for.
+
+## D83. The drone comes down by where it swings, not by its own speed
+Before publishing D80 to D82, the new version was compared with the published one on 97 dockings of `phone-peek`, in alternating blocks so that the computer was equally busy for both. The new one came down 13.2 mm off the middle on average, the old
+one 9.8, about a 1 in 100 chance if nothing had changed. No cause was found in the flying: the error of the speed, the drift of the heading, the swing and the error of the markers were the same for both.
+
+But the same 96 landings that can be judged showed what spoils a landing in either version. When it decides to come down, the drone knows where the dock is to 3 or 4 mm. It takes 0.2 s until it is between the guides, and there it slides on. In the
+worst landings it moved at 4 to 14 cm/s and believed it was 1 to 6. Over all moments above the dock its speed is off by 6.5 cm/s, while it swings at 10. The error is noise and not a delay: no shift in time makes it smaller.
+
+The markers tell more. Where the drone will be over the dock 0.2 s later follows from the way it has moved over the dock in the last 0.12 s and 0.24 s, and from its setpoint, which already knows where a swaying dock is about to be.
+
+**A first version did not work.** It left the setpoint out and asked for this on top of the old conditions. It landed more exactly, at 8.9 mm on average, but good moments became so rare that 7 of 24 dockings of `phone-peek` failed (published version: 3 of 24 next to them), and
+4 of 12 other flights gave up after six tries.
+
+**So the new condition now replaces the old ones** instead of being added to them. The long waits of that version were good for something: 1771 s above the dock are on record now, in 156 flights. The three numbers were fitted on the older flights and
+tried on the newer ones, and the other way round, and came out nearly the same (1.65, 0.51 and 0.24 against 1.62, 0.47 and 0.24). Each line below is for flights that the numbers were not fitted on, old / new:
+
+| It comes down when | Good moments per 100 s of waiting | Average miss at the first one | More than 2 cm off |
+|---|---|---|---|
+| its place and its own speed are right for 0.15 s (published) | 7.6 / 10.9 | 14.5 / 16.3 mm | 17% / 30% |
+| and it swings to a place within 11 mm (first version) | 4.6 / 6.6 | 13.4 / 15.2 | 10% / 25% |
+| **it swings to a place within 8 mm, seen with the setpoint (now)** | **17.6 / 18.6** | **11.3 / 11.0** | **8% / 9%** |
+| the same, and that for 0.15 s | 6.7 / 7.1 | 13.1 / 12.1 | 17% / 10% |
+| the same, and its own speed is below 6 cm/s | 11.6 / 10.5 | 11.3 / 10.6 | 6% / 5% |
+
+The error of the prediction falls from 11 to 7 mm sideways and from 15 to 11 mm lengthwise with the setpoint. Waiting for the good moment to last makes it worse: by then it is over. The misses in the table are larger than in flight, where the drone still
+steers on the way down.
+
+**If the operator sets off** just when the drone is about to come down, the drone cannot know. It decides sooner now, so that happens more often: it sat down on somebody who had just set off in 578 instead of 465 of 3000 simulated tries. What counts is the harm in
+that. Bad seats on somebody walking: 102 instead of 92, the same within chance. Touches of the board: 298 instead of 441, because the drone spends less time in front of the chest. Two unit tests had limits on how often it sits down, not on the
+harm. One limit now is on bad seats (at most 1 in 15 of those who set off; it is 1 in 20), the other went from 1 in 5 to 1 in 4 of 25 tries, and the latest moment after setting off from 0.75 to 0.9 s.
+
+**In the full simulator**, `phone-peek`, all rounds of these two days together. The first three versions flew in alternating blocks, the last one on its own afterwards:
+
+| Version | Docked | Tries | Average miss | More than 2 cm off | Touched the operator |
+|---|---|---|---|---|---|
+| Published | 66 of 72 | 2.0 | 10.7 mm | 5 of 71 | 8 |
+| With D80 to D82 | 43 of 49 | 1.8 | 13.2 | 6 of 49 | 5 |
+| And the first version of this rule | 17 of 24 | 3.3 | 8.9 | 1 of 18 | 2 |
+| **And this rule** | **24 of 24** | **1.2** | **8.6** | **0 of 24** | **1** |
+
+2 mm between the first and the last line may be chance (1 in 6), but six failed dockings in 72 against none in 24, and 2.0 tries against 1.2, point the same way. Of 12 flights of `dock-stand`, `dock-leave`, `dock-walking`, `phone-buttons` and `phone-recall`, all
+docked, 11 of them in the first try. One came down 20 mm off, which is the limit. `dock-follow` failed twice more: in its dust the drone loses sight of the markers and gave up after six tries, and once its height slipped by a metre in 5 s
+while it climbed, so that the second storey was drawn in the wrong place. Such slips are old: 27 of 277 flights with several storeys had one before D80, and 2 of 38 since. Vision alone keeps the height, and nothing checks it.
+
+The full round of the 33 test flights with this version: 32 passed, `dock-follow` among them with 95% of the map right. `go-22-up1` stopped 36 cm from its goal. With D80 to D82 alone it had been 27.

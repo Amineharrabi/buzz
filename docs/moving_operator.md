@@ -161,5 +161,5 @@ class Docking {
 };
 ```
 
-It starts about 1.2 m in front of the dock with a free line of sight, and only while `standing`. If the operator walks off, if no marker is seen for a while, or if the drone is not steady above the ledge, it backs
+It starts about 1.2 m in front of the dock with a free line of sight, and only while `standing`. If the operator walks off, if no marker is seen for a while, or if no moment comes in which the drone would land in the middle of the ledge, it backs
 off straight away from the chest, and tries again a limited number of times. It never flies higher than the marker board or closer to the body than the dock itself.
